@@ -32,7 +32,7 @@ export const methods:Record<string,z.ZodType>={
   'sessions.messagePart':z.strictObject({sessionId,messageId:z.string().min(1).max(256),revision,part:z.number().int().min(0).max(100000)}),
   'sessions.handoffPreview':z.strictObject({sessionId}),
   'sessions.handoffCreate':z.strictObject({sourceSessionId:sessionId,sourceDigest:hash,draft:z.string().min(1).max(100000),provider,projectId,model:z.string().max(512).optional(),effort:z.string().max(32).optional(),tools:z.boolean().default(false)}),
-  'sessions.history':z.strictObject({projectId,provider:z.enum(['codex','claude']).default('codex')}),
+  'sessions.history':z.strictObject({projectId,provider:z.enum(['codex','claude','antigravity']).default('codex')}),
   'sessions.import':z.strictObject({historyId:uuid,externalWriterStopped:z.literal(true)}),
   // desktopAttachments: the desktop draft's own attachments, as the phone reviewed them (W10).
   // expectedRouteRevision: the connection the phone reviewed (sessions.routeRevision); workbenchAcknowledged:

@@ -374,3 +374,51 @@ test('the inspector and pal memory retry can start failed memory work again', as
   const result = await f.memory.graph(undefined, 'retry', {});
   assert.equal(result.scheduled, true);
 });
+
+test('Memory refreshes status.pending and notifies listeners on projection_progress without leaking timers on close', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'pal-memory-progress-'));
+  const server = createServer(async (req, res: ServerResponse) => {
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    const body = raw ? JSON.parse(raw) : {};
+    if (req.url === '/api/tags') res.end(JSON.stringify({ models: [{ model: 'nomic-embed-text:latest', digest: 'embed-v1' }, { model: 'chat', digest: 'chat-v1' }] }));
+    else if (req.url === '/api/show') res.end(JSON.stringify(body.model === 'chat' ? { capabilities: ['completion'] } : { capabilities: ['embedding'] }));
+    else if (req.url === '/api/embed') res.end(JSON.stringify({ embeddings: body.input.map(() => [1, 0, 0]) }));
+    else { res.statusCode = 404; res.end('{}'); }
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const host = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+  const store = new Store(directory);
+  const settings: Settings = { ...store.settings(), ollama: { host, model: 'chat' }, memory: { enabled: true, model: 'nomic-embed-text', allowCloudMemory: true, allowCloudExtraction: false } };
+  let notifications = 0;
+  const memory = new Memory(store, () => settings, () => { notifications++; });
+  t.after(async () => {
+    await memory.close();
+    store.close();
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    await rm(directory, { recursive: true, force: true });
+  });
+  await memory.ready;
+
+  const codex = session('codex', 'codex-progress', directory);
+  store.saveSession(codex);
+  await memory.save(codex, 'Progress tracking test memory.');
+  const beforePending = memory.summary().pending;
+  assert.ok(beforePending > 0, 'saving creates pending outbox jobs');
+
+  const notifyBefore = notifications;
+  const canonical = memory.service.canonical;
+  const job = await canonical.call('claim_job', { backend: 'vector' });
+  assert.ok(job?.id);
+  await canonical.call('finish_job', { id: job.id });
+
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline && memory.summary().pending >= beforePending) {
+    await new Promise(resolve => setTimeout(resolve, 50));
+  }
+  assert.ok(memory.summary().pending < beforePending, `expected pending (${memory.summary().pending}) to decrease below ${beforePending}`);
+  assert.ok(notifications > notifyBefore, 'listeners were notified after projection_progress refreshed status');
+
+  await memory.close();
+});

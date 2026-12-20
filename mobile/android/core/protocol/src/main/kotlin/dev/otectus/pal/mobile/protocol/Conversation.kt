@@ -25,13 +25,16 @@ fun commandLedgerStatus(result: JsonElement): String? =
  * card stays in the conversation, where it happened, as a desktop-only reference.
  */
 fun Message.isConversationMessage(): Boolean = role in setOf("user", "assistant") &&
-    kind in setOf("text", "message", "", "question", "answer", "queued", "queue-cancelled", "delegation") || isDesktopOnlyResult()
+    kind in setOf("text", "message", "", "question", "answer", "queued", "queue-cancelled", "delegation", "continuation") || isDesktopOnlyResult()
 
 /** A Workbench result (proposed changes, files or images, a run) that is reviewed on the desktop. */
 fun Message.isDesktopOnlyResult(): Boolean = role == "workbench"
 
 /** A user-role row PAL wrote itself when delegated work reported back; never the user's own words. */
 fun Message.isDelegationUpdate(): Boolean = role == "user" && kind == "delegation"
+
+/** A user-role row PAL wrote itself when it continued a task after a provider usage limit; never the user's own words. */
+fun Message.isAutomaticContinuation(): Boolean = role == "user" && kind == "continuation"
 
 /** Keep streamed revisions when a slower history request returns an older copy. */
 fun mergeMessages(current: List<Message>, incoming: List<Message>): List<Message> {

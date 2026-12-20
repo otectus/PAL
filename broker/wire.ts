@@ -24,15 +24,17 @@ export class JsonLines {
 export class RpcResponseError extends Error {}
 export class RpcProcess extends EventEmitter {
   child: ChildProcessWithoutNullStreams; seq = 0; closed = false; stderr = '';
-  pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
-  constructor(command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv = process.env) {
-    super(); this.child = spawn(command, args, { cwd, env, stdio: 'pipe', detached: true });
+  readonly jsonrpc: boolean;
+  pending = new Map<number, { resolve: (v: any) => void; reject: (e: Error) => void; timer: NodeJS.Timeout | undefined }>();
+  constructor(command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv = process.env, options?: { jsonrpc?: boolean }) {
+    super(); this.jsonrpc = options?.jsonrpc === true;
+    this.child = spawn(command, args, { cwd, env, stdio: 'pipe', detached: true });
     const lines = new JsonLines();
     this.child.stdout.setEncoding('utf8');
     this.child.stdout.on('data', chunk => {
       try { lines.push(chunk, message => {
         if (message.id !== undefined && !message.method && this.pending.has(message.id)) {
-          const p = this.pending.get(message.id)!; clearTimeout(p.timer); this.pending.delete(message.id);
+          const p = this.pending.get(message.id)!; if (p.timer) clearTimeout(p.timer); this.pending.delete(message.id);
           message.error ? p.reject(new RpcResponseError(message.error.message || JSON.stringify(message.error))) : p.resolve(message.result);
         } else this.emit('message', message);
       }); } catch (e) { this.emit('fault', e); void this.close().catch(error => this.emit('fault',error)); }
@@ -42,7 +44,7 @@ export class RpcProcess extends EventEmitter {
     this.child.on('error', error => this.emit('fault', error));
     this.child.on('close', (code, signal) => {
       this.closed = true;
-      for (const p of this.pending.values()) { clearTimeout(p.timer); p.reject(new Error('Provider disconnected')); }
+      for (const p of this.pending.values()) { if (p.timer) clearTimeout(p.timer); p.reject(new Error('Provider disconnected')); }
       this.pending.clear(); this.emit('exit', code, signal);
     });
     this.child.stdin.on('error', error => this.emit('fault', error));
@@ -51,12 +53,15 @@ export class RpcProcess extends EventEmitter {
     if (this.closed || !this.child.stdin.writable) throw new Error('Provider disconnected');
     this.child.stdin.write(JSON.stringify(message) + '\n');
   }
+  notify(method: string, params?: unknown) {
+    this.write({ ...(this.jsonrpc ? { jsonrpc: '2.0' } : {}), method, ...(params !== undefined ? { params } : {}) });
+  }
   request(method: string, params: unknown, timeout = 60000, onDispatched?: () => void): Promise<any> {
     const id = ++this.seq;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`${method} timed out; the request may have been received`)); }, timeout);
+      const timer = timeout > 0 ? setTimeout(() => { this.pending.delete(id); reject(new Error(`${method} timed out; the request may have been received`)); }, timeout) : undefined;
       this.pending.set(id, { resolve, reject, timer });
-      try { this.write({ id, method, params }); onDispatched?.(); } catch (e) { clearTimeout(timer); this.pending.delete(id); reject(e); }
+      try { this.write({ ...(this.jsonrpc ? { jsonrpc: '2.0' } : {}), id, method, params }); onDispatched?.(); } catch (e) { if (timer) clearTimeout(timer); this.pending.delete(id); reject(e); }
     });
   }
   private closing?: Promise<void>;

@@ -9,6 +9,7 @@ import type { Session, Approval, CompatibleEndpoint } from '../types.ts';
 import { workbenchFamilies, type WorkbenchFamily } from '../tools/contracts.ts';
 import { ordinarySettings, remoteError, busy } from '../execution.ts';
 import type { RemoteExecution } from '../execution.ts';
+import { quotaView } from '../quota.ts';
 import { categoryEnabled } from '../permissions.ts';
 import { actionDefinitions, validateAction, applications, windows, audioStatus, mediaStatus, desktopAction } from '../desktop.ts';
 import { ollamaHost, ollamaModels } from '../ollama.ts';
@@ -289,6 +290,8 @@ export class Router {
       // W10: the desktop draft's attachments (name, kind, size and digest, never a path) travel with its text.
       draftAttachments:includeDraft?this.draftAttachments(s):[],
       updated:s.updated,activity:s.activity,agents:this.agentsDto(s),parentId:s.parentId,timeZone:s.timeZone??null,
+      // A turn paused at a provider usage limit: when it resumes (UTC ms; the phone shows it in its own zone) and whether that is estimated.
+      quotaWait:quotaView(s.quotaWait)??null,
       // The stored choice for the provider PAL runs (Ollama or a hosted API), and separately whether this route allows it.
       tools:(s.provider==='ollama'?s.ollama?.tools:isApiProvider(s.provider)?s.api?.tools:false)===true,...this.toolsAvailability(s),
       ...(isApiProvider(s.provider)?{routeRevision:this.routeRevision(s),providerOptions:s.api?.options,imagesAvailable:this.core.apiModelGate(s.provider,s.model||'',s.connectionId,'images')}:{}),

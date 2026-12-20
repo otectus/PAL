@@ -31,5 +31,6 @@ export function autoApprove(settings: Settings, approval: Pick<Approval, 'kind' 
 }
 export function cliBypassArgs(provider: Provider): string[] {
   return provider === 'codex' ? ['--dangerously-bypass-approvals-and-sandbox']
-    : provider === 'claude' ? ['--dangerously-skip-permissions', '--settings', JSON.stringify({ sandbox: { enabled: false } })] : [];
+    : provider === 'claude' ? ['--dangerously-skip-permissions', '--settings', JSON.stringify({ sandbox: { enabled: false } })]
+    : provider === 'antigravity' ? ['--dangerously-skip-permissions'] : [];
 }

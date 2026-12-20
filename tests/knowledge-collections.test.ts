@@ -436,3 +436,78 @@ test('withdrawing cloud consent while the collection is being indexed stops the 
   assert.equal(core.collections.job?.error, 'Indexing was cancelled');
   assert.equal(await hosted(), 0);
 });
+
+test('prefix bindings pick most-specific directory, mask with empty array, clear, strip deleted IDs, and skip mod build/run folders', async t => {
+  const { root, docs, core } = await fixture(t);
+  await mkdir(join(docs, 'run'), { recursive: true });
+  await mkdir(join(docs, 'out'), { recursive: true });
+  await writeFile(join(docs, 'run', 'runlog.md'), 'skiprunfoldersecret');
+  await writeFile(join(docs, 'out', 'artifact.md'), 'skipoutfoldersecret');
+  let parentCol = await core.rpc('collections.create', { name: 'Parent docs', allowCloud: true });
+  parentCol = await core.rpc('collections.addSource', { id: parentCol.id, expectedRevision: parentCol.revision, path: docs });
+  await indexed(core, parentCol.id);
+  const childDocs = join(root, 'child-docs');
+  await mkdir(childDocs);
+  await writeFile(join(childDocs, 'porting.md'), '# NeoForge Porting\n\nDeferredHolder replaces RegistryObject in NeoForge 1.21.1.');
+  let childCol = await core.rpc('collections.create', { name: 'Child docs', allowCloud: true });
+  childCol = await core.rpc('collections.addSource', { id: childCol.id, expectedRevision: childCol.revision, path: childDocs });
+  await indexed(core, childCol.id);
+
+  // Skipped Minecraft runtime/build folders are never indexed.
+  const sDocs = core.store.session((await core.create({ provider: 'codex', cwd: docs, trusted: true })).id);
+  await core.rpc('collections.bind', { id: parentCol.id, target: 'session', sessionId: sDocs.id, bound: true });
+  assert.equal((await core.collections.context(sDocs, 'skiprunfoldersecret', 2000, 'cloud', new AbortController().signal)).text, '');
+  assert.equal((await core.collections.context(sDocs, 'skipoutfoldersecret', 2000, 'cloud', new AbortController().signal)).text, '');
+  assert.match((await core.collections.context(sDocs, 'How does the zircon flag work?', 2000, 'cloud', new AbortController().signal)).text, /zircon flag enables offline mode/);
+
+  const parentDir = join(root, 'work');
+  const nestedDir = join(parentDir, 'neoforge-1.21.1');
+  const suppressedDir = join(parentDir, 'fabric');
+  const siblingDir = join(root, 'work-other');
+  for (const dir of [nestedDir, suppressedDir, siblingDir]) await mkdir(dir, { recursive: true });
+
+  await core.rpc('collections.bind', { id: parentCol.id, target: 'prefix', path: parentDir + '/', bound: true });
+  await core.rpc('collections.bind', { id: childCol.id, target: 'prefix', path: nestedDir, bound: true });
+  await core.rpc('collections.bind', { id: null, target: 'prefix', path: suppressedDir, bound: false });
+
+  const sParent = core.store.session((await core.create({ provider: 'codex', cwd: parentDir, trusted: true })).id);
+  const sNested = core.store.session((await core.create({ provider: 'codex', cwd: nestedDir, trusted: true })).id);
+  const sSuppressed = core.store.session((await core.create({ provider: 'codex', cwd: suppressedDir, trusted: true })).id);
+  const sSibling = core.store.session((await core.create({ provider: 'codex', cwd: siblingDir, trusted: true })).id);
+
+  assert.deepEqual(core.collections.bound(sParent).map(c => c.id), [parentCol.id]);
+  assert.deepEqual(core.collections.bound(sNested).map(c => c.id), [childCol.id]);
+  assert.deepEqual(core.collections.bound(sSuppressed).map(c => c.id), []);
+  assert.deepEqual(core.collections.bound(sSibling).map(c => c.id), []);
+
+  const listed = await core.rpc('collections.list', { sessionId: sNested.id });
+  assert.equal(listed.collections.find((c: any) => c.id === childCol.id).bound.prefix, true);
+  assert.equal(listed.collections.find((c: any) => c.id === parentCol.id).bound.prefix, false);
+
+  await core.rpc('collections.bind', { target: 'prefix', path: suppressedDir, clear: true });
+  assert.deepEqual(core.collections.bound(sSuppressed).map(c => c.id), [parentCol.id]);
+
+  // Deleting a collection strips it from bindings.prefixes while keeping explicit empty suppressions.
+  const childCur = (await core.rpc('collections.list', {})).collections.find((c: any) => c.id === childCol.id);
+  await core.rpc('collections.delete', { id: childCol.id, expectedRevision: childCur.revision, confirmed: true });
+  assert.deepEqual((await core.rpc('collections.list', {})).bindings.prefixes[nestedDir], []);
+});
+
+test('skipWeakOnly drops weak-only excerpts without blocking strong excerpts', async t => {
+  const { root, docs, core } = await fixture(t);
+  let col = await core.rpc('collections.create', { name: 'Weak filter docs', allowCloud: true });
+  col = await core.rpc('collections.addSource', { id: col.id, expectedRevision: col.revision, path: docs });
+  await indexed(core, col.id);
+  const s = core.store.session((await core.create({ provider: 'codex', cwd: root, trusted: true })).id);
+  await core.rpc('collections.bind', { id: col.id, target: 'session', sessionId: s.id, bound: true });
+
+  const weakQuery = 'orchid zeppelin tangerine waterfall quasar telescope';
+  const unfiltered = await core.collections.context(s, weakQuery, 2000, 'cloud', new AbortController().signal);
+  assert.match(unfiltered.text, /"weak_match":true/);
+  const filtered = await core.collections.context(s, weakQuery, 2000, 'cloud', new AbortController().signal, undefined, { skipWeakOnly: true });
+  assert.equal(filtered.text, '');
+  assert.ok(filtered.detail.dropped > 0);
+
+  const strong = await core.collections.context(s, 'How does the zircon flag work?', 2000, 'cloud', new AbortController().signal, undefined, { skipWeakOnly: true });
+  assert.match(strong.text, /zircon flag enables offline mode/);
+});

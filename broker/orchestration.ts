@@ -4,7 +4,7 @@ import type { Core } from './core.ts';
 import { categoryEnabled } from './permissions.ts';
 import type { Session, ToolDefinition } from './types.ts';
 
-const delegates = ['codex','claude',...apiProviders];
+const delegates = ['codex','claude','antigravity',...apiProviders];
 const id = { type: 'string', maxLength: 150, description: 'ID of a session delegated by this conversation' };
 const prompt = { type: 'string', minLength: 1, maxLength: 100000, description: 'The complete task and context to send to this provider. The user reviews it before sending. State the objective, what to read first, the relevant files, constraints and what not to change, how to check the result, and what to report back.' };
 // A next task the user asked for, declared with this one. It travels with this task's delegation update,
@@ -64,7 +64,9 @@ export async function orchestrate(core: Core, parentId: string, name: string, ar
   const parent = permitted();
   const children = () => core.store.sessions().filter(s => s.parentId === parentId);
   const owned = () => { const session = core.store.session(args.id); if (session.parentId !== parentId || session.mode !== 'managed' || !delegates.includes(session.provider)) throw new Error('This conversation can only manage its own delegated sessions'); return session; };
-  const summary = (s: Session) => ({ id: s.id, provider: s.provider, title: s.title, status: s.status, model: s.model, error: s.error });
+  // A delegated session paused at its provider's usage limit has not ended: PAL continues it after the reset (broker/quota.ts).
+  const summary = (s: Session) => ({ id: s.id, provider: s.provider, title: s.title, status: s.status, model: s.model, error: s.error,
+    ...(s.quotaWait && s.quotaWait.state !== 'running' ? { waitingForUsageLimit: { resumesAt: new Date(s.quotaWait.dueAt).toISOString(), estimated: s.quotaWait.estimated } } : {}) });
   // A read that finds the delegated turn ended consumes its update: this turn already has the result.
   const read = () => {
     core.flush(); const session = owned();
@@ -72,7 +74,7 @@ export async function orchestrate(core: Core, parentId: string, name: string, ar
     if (!busy(session)) core.pings.consume(parentId, session.id);
     return result;
   };
-  const permittedRoute=(provider:ProviderId,connectionId?:string)=>!parent.remote || !!core.remoteAuthority?.(parent.remote,{...parent,provider,connectionId});
+  const permittedRoute=(provider:ProviderId,connectionId?:string)=>(provider!=='antigravity'||!parent.remote||ownerControlled(parent))&&(!parent.remote || !!core.remoteAuthority?.(parent.remote,{...parent,provider,connectionId}));
   if (name === 'providers.list') return delegates.flatMap(id=>{
     const provider=id as ProviderId, catalog=core.capabilities[provider];
     const accounts=core.chatConnections.list().filter(c=>c.kind===provider&&permittedRoute(provider,c.id)).map(c=>({id:c.id,name:c.name}));

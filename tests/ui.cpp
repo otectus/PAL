@@ -2535,6 +2535,36 @@ Unicode: café ✦ 日本語
         QVERIFY(update->property("border").value<QObject*>()->property("color").value<QColor>()!=own->property("border").value<QObject*>()->property("color").value<QColor>());
         capture("delegation-update");
     }
+    void usageLimitResume(){
+        // Settings › Application: on by default, one broker value, and the switch round-trips through settings.update.
+        openCategory("application");
+        auto toggle=item("autoResume");QVERIFY(toggle);
+        QVERIFY(app->state().value("settings").toMap().value("autoResume").toBool());QVERIFY(toggle->property("checked").toBool());
+        click("autoResume");QTRY_VERIFY(!app->state().value("settings").toMap().value("autoResume").toBool());QTRY_VERIFY(!toggle->property("checked").toBool());
+        click("autoResume");QTRY_VERIFY(app->state().value("settings").toMap().value("autoResume").toBool());QTRY_VERIFY(toggle->property("checked").toBool());
+        // A Codex task stopped at its usage limit keeps its reply so far and says when PAL continues it.
+        const auto created=call("session.create",{{"provider","codex"},{"cwd",data.path()},{"trusted",true},{"title","Usage limit check"}});
+        QVERIFY2(!created.contains("error"),qPrintable(created.value("error").toString()));
+        const auto id=created.value("id").toString();app->select(id);click("tab_Chat");
+        QVERIFY(!call("session.send",{{"id",id},{"text","usage-limit-check"}}).contains("error"));
+        QTRY_VERIFY_WITH_TIMEOUT(item("quotaWait"),8000);
+        const auto line=item("quotaWaitText")->property("text").toString();
+        QVERIFY2(line.startsWith(QString::fromUtf8("Codex usage limit reached · Resumes ")),qPrintable(line));
+        QCOMPARE(app->session().value("status").toString(),QString("interrupted"));
+        QVERIFY(app->session().value("error").toString().isEmpty());
+        // Waiting for the limit is not waiting for a person: no request, no error line, and the list says when it resumes.
+        QVERIFY(app->state().value("approvals").toList().isEmpty());QVERIFY(!item("sessionError"));
+        QTRY_VERIFY(item("sessionStatus_"+id));
+        QVERIFY2(item("sessionStatus_"+id)->property("text").toString().contains(QString::fromUtf8("usage limit · resumes ")),qPrintable(item("sessionStatus_"+id)->property("text").toString()));
+        auto replied=[&]{for(const auto &m:app->messages())if(m.toMap().value("text").toString()=="Edited the file; running the checks next.")return true;return false;};
+        QTRY_VERIFY(replied());
+        capture("usage-limit-waiting");
+        QTRY_VERIFY(item("cancelAutoResume"));click("cancelAutoResume");
+        QTRY_VERIFY(!item("quotaWait"));
+        QTRY_VERIFY(app->session().value("error").toString().startsWith("Automatic resume cancelled."));
+        QTRY_VERIFY2(!item("sessionStatus_"+id)->property("text").toString().contains(QString::fromUtf8("usage limit")),qPrintable(item("sessionStatus_"+id)->property("text").toString()));
+        capture("usage-limit-cancelled");
+    }
     void ollamaConversation(){
         auto defaults=openSetting("ollamaDefaultModel");QVERIFY(defaults);
         QTRY_COMPARE_WITH_TIMEOUT(defaults->property("count").toInt(),3,5000);

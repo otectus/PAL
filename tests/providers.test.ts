@@ -601,3 +601,207 @@ test('Claude history titles skip command, caveat and memory records', () => {
   assert.equal(claudeTranscriptTitle([{ type: 'user', message: { content: '<pal_memory_data>\n{"episodes":[]}\n</pal_memory_data>\n\nWhat changed?' } }]), 'What changed?');
   assert.equal(claudeTranscriptTitle([{ type: 'summary' }]), '');
 });
+
+// ——— Usage limits (broker/quota.ts): which provider signals end a managed turn with a `quota` outcome ———
+
+async function claudeRun(t: any, linger = '400') {
+  const f = await fixture(t); withEnv(t, { PAL_FIXTURE_CLAUDE_SCENARIO: 'silent', PAL_FIXTURE_LINGER_MS: linger });
+  const events: any[] = [];
+  const adapter = new ClaudeAdapter({ ...f.session, provider: 'claude' }, { token: 'fixture', event: event => events.push(event), native() {}, async approve() {} });
+  t.after(() => adapter.close());
+  await adapter.send('Do the task'); const proc = adapter.process!;
+  const main = { session_id: 'claude-thread', parent_tool_use_id: null };
+  const emit = (message: any) => proc.emit('message', message);
+  const rejection = (info: any = {}) => emit({ type: 'rate_limit_event', session_id: 'claude-thread', rate_limit_info: { status: 'rejected', rateLimitType: 'five_hour', resetsAt: Math.floor(Date.now() / 1000) + 3600, ...info } });
+  const limitError = (text = 'You’ve hit your 5-hour limit · resets 3pm') => emit({ type: 'assistant', ...main, error: 'rate_limit', message: { id: 'limit-message', content: [{ type: 'text', text }] } });
+  const errorResult = (text = 'You’ve hit your 5-hour limit · resets 3pm') => emit({ type: 'result', subtype: 'success', session_id: 'claude-thread', is_error: true, result: text, api_error_status: 429 });
+  const terminal = () => events.filter(event => ['complete', 'error', 'interrupted', 'quota'].includes(event.type));
+  return { proc, events, emit, main, rejection, limitError, errorResult, terminal, exited: () => once(proc, 'exit') };
+}
+
+test('Claude: a rejected usage limit ends the parent turn once, keeps the streamed reply and turns the CLI’s words into a notice', async t => {
+  const r = await claudeRun(t);
+  r.emit({ type: 'system', subtype: 'init', ...r.main });
+  // A streamed reply whose final message carries the same id as its stream.
+  r.emit({ type: 'stream_event', ...r.main, event: { type: 'message_start', message: { id: 'reply-1' } } });
+  r.emit({ type: 'stream_event', ...r.main, event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'Edited the file.' } } });
+  r.emit({ type: 'assistant', ...r.main, message: { id: 'reply-1', content: [{ type: 'text', text: 'Edited the file.' }] } });
+  for (let n = 0; n < 3; n++) r.rejection();
+  r.limitError(); r.errorResult();
+  await r.exited();
+  const outcomes = r.terminal();
+  assert.deepEqual(outcomes.map(event => event.type), ['quota'], 'repeated rejections, the result and the exit are one outcome');
+  assert.equal(outcomes[0].data.provider, 'claude'); assert.equal(outcomes[0].data.source, 'structured'); assert.equal(outcomes[0].data.acknowledged, true);
+  assert.equal(outcomes[0].data.windows[0].kind, 'five_hour');
+  const replies = r.events.filter(event => event.type === 'message');
+  assert.deepEqual(replies.map(event => [event.id, event.text]), [['reply-1', 'Edited the file.']], 'the partial reply keeps its own text');
+  assert.ok(r.events.some(event => event.type === 'tool' && event.data?.notice === true && /5-hour limit/.test(event.text)));
+});
+
+test('Claude: a rejection resolved at process exit, without a result, is still one outcome', async t => {
+  const r = await claudeRun(t);
+  r.emit({ type: 'system', subtype: 'init', ...r.main });
+  r.rejection(); r.limitError();
+  await r.exited();
+  assert.deepEqual(r.terminal().map(event => event.type), ['quota']);
+});
+
+test('Claude: warnings, later success, provider retries and a child’s limit leave the parent turn running', async t => {
+  await t.test('an advisory warning', async t => {
+    const r = await claudeRun(t);
+    r.emit({ type: 'rate_limit_event', session_id: 'claude-thread', rate_limit_info: { status: 'allowed_warning', rateLimitType: 'five_hour', utilization: .92 } });
+    r.emit({ type: 'assistant', ...r.main, message: { id: 'done', content: [{ type: 'text', text: 'Done.' }] } });
+    r.emit({ type: 'result', subtype: 'success', session_id: 'claude-thread', is_error: false, result: 'Done.' });
+    await r.exited();
+    assert.deepEqual(r.terminal().map(event => event.type), ['complete']);
+  });
+  await t.test('a refused request followed by a later answer (a retry or another model) withdraws the evidence', async t => {
+    const r = await claudeRun(t);
+    r.rejection();
+    r.emit({ type: 'system', subtype: 'api_retry', session_id: 'claude-thread', attempt: 1, max_retries: 10, retry_delay_ms: 1000, error_status: 429, error: 'rate_limit' });
+    r.emit({ type: 'assistant', ...r.main, message: { id: 'fallback', content: [{ type: 'text', text: 'Continuing with another model.' }] } });
+    // A different failure later in the turn is that failure, not a usage limit.
+    r.emit({ type: 'assistant', ...r.main, error: 'server_error', message: { id: 'server', content: [{ type: 'text', text: 'API Error: 500' }] } });
+    r.emit({ type: 'result', subtype: 'success', session_id: 'claude-thread', is_error: true, result: 'API Error: 500', api_error_status: 500 });
+    await r.exited();
+    assert.deepEqual(r.terminal().map(event => event.type), ['error']);
+  });
+  await t.test('a subagent stopped at a limit while the parent finishes', async t => {
+    const r = await claudeRun(t);
+    r.emit({ type: 'assistant', ...r.main, message: { id: 'root', content: [{ type: 'tool_use', id: 'agent-tool', name: 'Agent', input: { subagent_type: 'researcher', description: 'Investigate' } }] } });
+    r.emit({ type: 'assistant', session_id: 'claude-thread', parent_tool_use_id: 'agent-tool', error: 'rate_limit', message: { id: 'child-limit', content: [{ type: 'text', text: 'You’ve hit your 5-hour limit · resets 3pm' }] } });
+    r.emit({ type: 'user', ...r.main, message: { content: [{ type: 'tool_result', tool_use_id: 'agent-tool', is_error: true, content: 'Agent failed' }] } });
+    r.emit({ type: 'assistant', ...r.main, message: { id: 'answer', content: [{ type: 'text', text: 'The researcher stopped; here is what I found myself.' }] } });
+    r.emit({ type: 'result', subtype: 'success', session_id: 'claude-thread', is_error: false, result: 'done' });
+    await r.exited();
+    assert.deepEqual(r.terminal().map(event => event.type), ['complete']);
+  });
+  await t.test('limit words in the model’s own reply or a tool result', async t => {
+    const r = await claudeRun(t);
+    r.emit({ type: 'assistant', ...r.main, message: { id: 'prose', content: [{ type: 'text', text: 'You’ve hit your 5-hour limit · resets 3pm' }] } });
+    r.emit({ type: 'user', ...r.main, message: { content: [{ type: 'tool_result', tool_use_id: 'x', content: 'Claude AI usage limit reached|1764270000' }] } });
+    r.emit({ type: 'result', subtype: 'error_during_execution', session_id: 'claude-thread', is_error: true, errors: ['Tool failed'] });
+    await r.exited();
+    assert.deepEqual(r.terminal().map(event => event.type), ['error']);
+  });
+});
+
+test('Claude: a subagent’s refused request does not pause a parent that failed for another reason', async t => {
+  const r = await claudeRun(t);
+  r.emit({ type: 'system', subtype: 'init', ...r.main });
+  r.emit({ type: 'assistant', ...r.main, message: { id: 'root', content: [{ type: 'tool_use', id: 'agent-tool', name: 'Agent', input: { subagent_type: 'researcher', description: 'Investigate' } }] } });
+  // The account's rejection reaches the session's stream while the subagent's request is refused.
+  r.rejection();
+  r.emit({ type: 'user', ...r.main, message: { content: [{ type: 'tool_result', tool_use_id: 'agent-tool', is_error: true, content: 'Agent failed' }] } });
+  r.emit({ type: 'result', subtype: 'error_during_execution', session_id: 'claude-thread', is_error: true, errors: ['A tool failed'] });
+  await r.exited();
+  assert.deepEqual(r.terminal().map(event => event.type), ['error']);
+});
+
+test('Claude: whether the prompt is in the session’s history comes from the user message the CLI names', async t => {
+  for (const named of [true, false]) {
+    const r = await claudeRun(t);
+    const uuid = named ? { user_message_uuid: 'user-message-1' } : {};
+    r.emit({ type: 'system', subtype: 'init', ...r.main });
+    r.rejection();
+    r.emit({ type: 'assistant', ...r.main, ...uuid, error: 'rate_limit', message: { id: 'limit-message', content: [{ type: 'text', text: 'You’ve hit your 5-hour limit · resets 3pm' }] } });
+    r.emit({ type: 'result', subtype: 'success', session_id: 'claude-thread', is_error: true, result: 'limit', api_error_status: 429, ...uuid });
+    await r.exited();
+    const outcome = r.terminal()[0];
+    assert.equal(outcome.type, 'quota');
+    assert.equal(outcome.data.recorded, named ? true : undefined, String(named));
+  }
+});
+
+test('Claude: only an api_error ending can be a usage limit; a context limit is not', async t => {
+  for (const reason of ['blocking_limit', 'rapid_refill_breaker', 'prompt_too_long', 'max_turns']) {
+    const r = await claudeRun(t);
+    r.rejection(); r.limitError();
+    r.emit({ type: 'result', subtype: 'success', session_id: 'claude-thread', is_error: true, result: 'Stopped', api_error_status: null, terminal_reason: reason });
+    await r.exited();
+    assert.deepEqual(r.terminal().map(event => event.type), ['error'], reason);
+  }
+  const r = await claudeRun(t);
+  r.rejection(); r.limitError();
+  r.emit({ type: 'result', subtype: 'success', session_id: 'claude-thread', is_error: true, result: 'limit', api_error_status: 429, terminal_reason: 'api_error' });
+  await r.exited();
+  assert.deepEqual(r.terminal().map(event => event.type), ['quota']);
+});
+
+test('Claude: limits that waiting cannot clear fail as before', async t => {
+  for (const [name, info, error] of [['credits required', { errorCode: 'credits_required' }, 'rate_limit'], ['a spend cap', { rateLimitType: 'overage' }, 'rate_limit'], ['billing', {}, 'billing_error'], ['login', {}, 'authentication_failed']] as const) {
+    const r = await claudeRun(t);
+    r.rejection(info);
+    r.emit({ type: 'assistant', ...r.main, error, message: { id: 'e', content: [{ type: 'text', text: 'Refused' }] } });
+    r.errorResult('Refused');
+    await r.exited();
+    assert.deepEqual(r.terminal().map(event => event.type), ['error'], name);
+  }
+});
+
+async function codexRun(t: any, limits?: any) {
+  const f = await fixture(t), events: any[] = [];
+  withEnv(t, { PAL_FIXTURE_CODEX_LIMITS: limits ? JSON.stringify(limits) : undefined });
+  const adapter = new CodexAdapter({ ...f.session, nativeId: null }, { token: 'fixture', event: event => events.push(event), native() {}, async approve() { return { choice: 'deny' }; } });
+  t.after(() => adapter.close()); await adapter.ready;
+  const threadId = adapter.session.nativeId!;
+  const limit = { message: 'You’ve hit your usage limit.', codexErrorInfo: 'usageLimitExceeded' };
+  const terminal = () => events.filter(event => ['complete', 'error', 'interrupted', 'quota'].includes(event.type));
+  return { adapter, events, threadId, limit, terminal };
+}
+
+test('Codex: a usage-limit failure waits for its turn to end, then reports the account’s window once', async t => {
+  const reset = Math.floor(Date.now() / 1000) + 7200;
+  const c = await codexRun(t);
+  await c.adapter.handle({ method: 'turn/started', params: { threadId: c.threadId, turn: { id: 'turn-1' } } });
+  await c.adapter.handle({ method: 'account/rateLimits/updated', params: { rateLimits: { limitId: 'codex', primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: reset } } } });
+  // A sparse update without the window keeps what was known.
+  await c.adapter.handle({ method: 'account/rateLimits/updated', params: { rateLimits: { limitId: 'codex', primary: null, credits: { hasCredits: false, unlimited: false } } } });
+  await c.adapter.handle({ method: 'error', params: { threadId: c.threadId, turnId: 'turn-1', willRetry: false, error: c.limit } });
+  assert.equal(c.terminal().length, 0, 'the error alone does not end the turn');
+  await c.adapter.handle({ method: 'turn/completed', params: { threadId: c.threadId, turn: { id: 'turn-1', status: 'failed', error: c.limit } } });
+  assert.deepEqual(c.terminal().map(event => event.type), ['quota']);
+  assert.deepEqual(c.terminal()[0].data.windows, [{ kind: 'five_hour', resetAt: reset * 1000, minutes: 300 }]);
+});
+
+test('Codex: retries in progress, a child’s limit and exhausted credits keep their existing paths', async t => {
+  await t.test('willRetry', async t => {
+    const c = await codexRun(t);
+    await c.adapter.handle({ method: 'error', params: { threadId: c.threadId, turnId: 'turn-1', willRetry: true, error: c.limit } });
+    await c.adapter.handle({ method: 'turn/completed', params: { threadId: c.threadId, turn: { id: 'turn-1', status: 'completed' } } });
+    assert.deepEqual(c.terminal().map(event => event.type), ['complete']);
+  });
+  await t.test('a child thread', async t => {
+    const c = await codexRun(t);
+    c.adapter.emitAgent('child-thread', { status: 'running', name: 'Helper' });
+    await c.adapter.handle({ method: 'error', params: { threadId: 'child-thread', turnId: 'child-turn', willRetry: false, error: c.limit } });
+    assert.equal(c.terminal().length, 0);
+    assert.equal(c.events.filter(event => event.type === 'agent' && event.id === 'child-thread').at(-1).data.status, 'failed');
+  });
+  await t.test('workspace credits', async t => {
+    const c = await codexRun(t);
+    await c.adapter.handle({ method: 'account/rateLimits/updated', params: { rateLimits: { limitId: 'codex', rateLimitReachedType: 'workspace_member_credits_depleted', primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: Math.floor(Date.now() / 1000) + 600 } } } });
+    await c.adapter.handle({ method: 'error', params: { threadId: c.threadId, turnId: 'turn-1', willRetry: false, error: c.limit } });
+    await c.adapter.handle({ method: 'turn/completed', params: { threadId: c.threadId, turn: { id: 'turn-1', status: 'failed', error: c.limit } } });
+    assert.deepEqual(c.terminal().map(event => event.type), ['error']);
+  });
+  await t.test('an ordinary failure', async t => {
+    const c = await codexRun(t);
+    await c.adapter.handle({ method: 'turn/completed', params: { threadId: c.threadId, turn: { id: 'turn-1', status: 'failed', error: { message: 'Rate limited; try again shortly', codexErrorInfo: 'rateLimitExceeded' } } } });
+    assert.deepEqual(c.terminal().map(event => event.type), ['error']);
+  });
+});
+
+test('Codex: a limit without a known reset reads the account’s windows; one whose turn never completes still ends', async t => {
+  const reset = Math.floor(Date.now() / 1000) + 3600;
+  const c = await codexRun(t, { limitId: 'codex', primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: reset } });
+  const previous = CodexAdapter.limitWaitMs; CodexAdapter.limitWaitMs = 50; t.after(() => { CodexAdapter.limitWaitMs = previous; });
+  await c.adapter.handle({ method: 'error', params: { threadId: c.threadId, turnId: 'turn-1', willRetry: false, error: c.limit } });
+  const until = Date.now() + 5000;
+  while (!c.terminal().length && Date.now() < until) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.deepEqual(c.terminal().map(event => event.type), ['quota']);
+  assert.equal(c.terminal()[0].data.windows[0].resetAt, reset * 1000, 'from account/rateLimits/read');
+  // The late completion changes nothing.
+  await c.adapter.handle({ method: 'turn/completed', params: { threadId: c.threadId, turn: { id: 'turn-1', status: 'failed', error: c.limit } } });
+  assert.deepEqual(c.terminal().map(event => event.type), ['quota']);
+});

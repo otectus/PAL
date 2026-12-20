@@ -50,6 +50,8 @@ internal fun sessionLabel(session: Session, pendingInput: Int = 0): SessionLabel
 
 @Composable
 internal fun sessionDisplayStatus(session: Session, pendingInput: Int = 0): String {
+    // Paused at its provider's usage limit: when it resumes, rather than "Interrupted".
+    if (pendingInput == 0) session.quotaWait?.let { return usageLimitStatus(it) }
     val label = sessionLabel(session, pendingInput)
     return label.plural?.let { pluralStringResource(it, label.count, label.count) }
         ?: label.string?.let { stringResource(it) } ?: session.status

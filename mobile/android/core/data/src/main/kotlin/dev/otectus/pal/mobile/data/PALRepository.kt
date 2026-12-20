@@ -152,6 +152,10 @@ data class DesktopNotice(
     val projectId: String? = null,
     val timerId: String? = null,
     val label: String? = null,
+    /** `quota` notices: whose usage limit paused the task, and when the desktop continues it (UTC milliseconds). */
+    val provider: String? = null,
+    val dueAt: Long? = null,
+    val estimated: Boolean = false,
 )
 
 class PALRepository(context: Context) {

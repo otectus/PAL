@@ -70,7 +70,7 @@ const O = 'owner.policy.v1', W = 'workbench.remote.v1', T = 'artifacts.transfer.
 
 /** Settings an owner phone edits, by family: only these keys, each validated by the desktop's own settings code. */
 export const settingsFamilies = {
-  companion: ['personality', 'assistantName', 'avatar', 'showMemoryCitations', 'sendKey', 'delegationUpdates'],
+  companion: ['personality', 'assistantName', 'avatar', 'showMemoryCitations', 'sendKey', 'delegationUpdates', 'autoResume'],
   appearance: ['desktopProfile', 'interfaceScale', 'topmost', 'scale', 'roaming', 'quiet', 'reducedMotion', 'motionIntensity', 'expressiveCues', 'idleEnergy', 'hidden'],
   voice: ['ttsProvider', 'hostedVoice', 'voice', 'speechEnabled', 'speechProviders', 'speechRate', 'speechPitch', 'speechVolume', 'speechBrief', 'speechCache', 'voiceCommands', 'audio', 'transcription'],
   models: ['ollama', 'conversationDefaults', 'compatible'],

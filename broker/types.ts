@@ -65,6 +65,11 @@ export type Session = {
   timeZone?: string;
   /** A05: the project task the person said this conversation works on; it ends with the task. */
   task?: { id: string; cwd: string; revision: string; text: string };
+  /**
+   * The one pending automatic continuation of a turn its provider stopped at a usage limit (broker/quota.ts).
+   * Stored with the conversation so the pause is one write; clients receive only its public view.
+   */
+  quotaWait?: import('./quota.ts').QuotaWait;
 };
 /** Overrides of a provider's defaults; an absent field keeps the provider's default. */
 export type ModelOptions = { temperature?: number; maxOutputTokens?: number; contextTokens?: number; keepAlive?: string };
@@ -94,7 +99,8 @@ export type ToolActivity = {
 /**
  * `kind` refines `role`: tool rows are 'tool' or 'agent', assistant rows may be 'question', and user rows may be
  * 'answer', 'queued' or 'queue-cancelled'. A 'delegation' row is user-role text that PAL writes itself when
- * delegated work reports back to the conversation that started it; it is never the user's words.
+ * delegated work reports back to the conversation that started it; it is never the user's words. A
+ * 'continuation' row is PAL's own note of the message it sent to continue a task after a provider usage limit.
  */
 export type Message = { providerOutputTrace?:import('./research/provider-output-files.ts').ProviderResponseTrace;id: string; sessionId: string; role: string; text: string; time: number; kind?: string; sources?: Source[]; revision?: string; turnId?: string;
   toolActivity?: ToolActivity;
@@ -158,6 +164,8 @@ export type Settings = {
   responsiveness: boolean;
   /** When a delegated Codex or Claude turn ends, its parent conversation takes an automatic turn to report it. */
   delegationUpdates: boolean;
+  /** When a provider stops a turn at a usage limit, PAL continues the same task after the reported reset (broker/quota.ts). */
+  autoResume: boolean;
   /** Time awareness: what models are told about the current date and time, and how PAL shows it. */
   time: import('./time.ts').TimeSettings;
   hidden: boolean; profile: 'manual' | 'scoped' | 'broad'; paused: boolean;
@@ -182,6 +190,7 @@ export type Approval = {
   fields?: Record<string, any>;
   remoteAllow?: boolean;
 };
+/** `quota` is a terminal outcome: the turn stopped at a replenishing usage limit; `data` is a QuotaOutcome (broker/quota.ts). */
 export type ProviderEvent = { type: string; id?: string; text?: string; data?: any; toolActivity?: ToolActivity };
 export type SendOptions = {
   originalFiles?:string[];
@@ -226,7 +235,7 @@ export const defaultSettings: Settings = {
   topmost: true, scale: 1, roaming: false, quiet: false, reducedMotion: false, motionIntensity: .7, expressiveCues: true, idleEnergy: 'lively', hidden: false,
   showMemoryCitations: false, sendKey: 'enter', notesVault: { path: '', enabled: false, allowCloud: false, folders: [] },
   compatible: { baseUrl: '', label: '', requiresKey: true, tools: false, images: false, streaming: true, usage: false, contextLength: 0, maxOutputTokens: 0 },
-  extensions: [], customTools: [], workbench: { imageConnections: [], vision: { provider: '', model: '' }, helper: { provider: '', model: '' }, ocr: { languages: 'eng' }, codeLab: { enabled: false }, lowMemory: false }, audio: { input: '', output: '' }, voiceCommands: { enabled: false, confirm: true, speakFeedback: false }, localServices: { managed: [], autostart: [] }, responsiveness: false, delegationUpdates: true, time: { ...defaultTimeSettings },
+  extensions: [], customTools: [], workbench: { imageConnections: [], vision: { provider: '', model: '' }, helper: { provider: '', model: '' }, ocr: { languages: 'eng' }, codeLab: { enabled: false }, lowMemory: false }, audio: { input: '', output: '' }, voiceCommands: { enabled: false, confirm: true, speakFeedback: false }, localServices: { managed: [], autostart: [] }, responsiveness: false, delegationUpdates: true, autoResume: true, time: { ...defaultTimeSettings },
   profile: 'scoped', paused: false, bypassCliPermissions: false, bypassComputerPermissions: false, categories: [], grants: [],
   position: { output: '', x: 0.86, y: 0.78 }, roamArea: { left: 0.05, right: 0.95, top: 0.5, bottom: 0.95 },
   onboarding: true, scripts: [],

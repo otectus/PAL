@@ -3,7 +3,8 @@ import { join, dirname, relative, resolve, matchesGlob } from 'node:path';
 import { canonical, matchRoot, ancestor } from './paths.ts';
 import { linuxNative, type LinuxNative, type FileEvent } from './native.ts';
 import { TelemetryState } from './state.ts';
-const excluded=new Set(['.git','node_modules','.venv','venv','vendor','target','build','dist','.cache','__pycache__','.next','.gradle','.idea','.local-deps','coverage']);
+const WATCH_BUDGET=32768;
+const excluded=new Set(['.git','node_modules','.venv','venv','vendor','target','build','dist','.cache','__pycache__','.next','.gradle','.idea','.local-deps','coverage','run','runs','run-client','run-server','run-data','out','.worktrees','.port-work','.extract','.decompiled']);
 export class Files {
   state:TelemetryState;native:LinuxNative;handle?:unknown;watches=new Map<number,string>(); directories=new Map<string,number>();heads=new Map<string,string>();
   pending=new Map<string,{root:string;path:string;at:number;ts:string;type:string;generation:number}>();queue:FileEvent[]=[];running=false;generation=0;stopped=false;
@@ -23,12 +24,12 @@ export class Files {
     }
     this.timer=setInterval(()=>void this.flush(),50);this.timer.unref();
   }
-  watch(path:string){if(this.directories.has(path)||this.stopped)return;if(this.watches.size>=8192){this.degraded('WATCH_BUDGET');return;}
+  watch(path:string){if(this.directories.has(path)||this.stopped)return;if(this.watches.size>=WATCH_BUDGET){this.degraded('WATCH_BUDGET');return;}
     try{const wd=this.native.add(this.handle,path);this.watches.set(wd,path);this.directories.set(path,wd);}catch(e:any){this.degraded(e.message==='WATCH_LIMIT'?'WATCH_LIMIT':'WATCH_UNAVAILABLE');}}
   async walk(root:string,path:string){
     if(this.stopped||this.ignore(root,path))return;
     try{const st=await lstat(path);if(st.isSymbolicLink()||!st.isDirectory())return;const resolved=await realpath(path);if(resolved!==path||!ancestor(root,resolved))return;
-      if(this.stopped)return;this.watch(path);if(this.watches.size>=8192)return;
+      if(this.stopped)return;this.watch(path);if(this.watches.size>=WATCH_BUDGET)return;
       const entries=await opendir(path);for await(const entry of entries){if(this.stopped)return;if(entry.isDirectory()&&!entry.isSymbolicLink()&&!this.ignore(root,join(path,entry.name)))await this.walk(root,join(path,entry.name));}
     }catch{if(!this.stopped)this.degraded('DIRECTORY_UNAVAILABLE');}
   }

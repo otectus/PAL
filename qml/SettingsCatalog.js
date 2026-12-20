@@ -168,11 +168,12 @@ var categories = [
             {label: "Include stderr from pal-run", target: "telemetryOutput", keywords: "errors output"}
         ]},
     {id: "application", group: "system", label: "Application", icon: "settings",
-        blurb: "PAL’s shortcut, how you send messages, the date and time, your backups, a health check and the way out.",
-        keywords: "hyprland shortcut keybinding send key enter composer time date clock timezone backup restore recovery health diagnostics quit exit",
+        blurb: "PAL’s shortcut, how you send messages, provider usage limits, the date and time, your backups, a health check and the way out.",
+        keywords: "hyprland shortcut keybinding send key enter composer usage limit quota resume time date clock timezone backup restore recovery health diagnostics quit exit",
         settings: [
             {label: "Copy Hyprland shortcut", target: "copyShortcut", keywords: "keybinding super toggle"},
             {label: "Send messages with", target: "sendKey", keywords: "enter ctrl control keyboard composer newline new line send button submit"},
+            {label: "Automatically resume after provider usage limits", target: "autoResume", keywords: "usage limit quota rate limit five hour weekly reset resume continue claude code codex paused cancel auto-resume"},
             {label: "Time awareness", target: "timeEnabled", keywords: "current date time clock today now assistant model knows"},
             {label: "Time zone", target: "timeZoneMode", keywords: "timezone zone iana utc offset travel phone device fixed"},
             {label: "Time since earlier messages", target: "timeConversation", keywords: "elapsed duration gap ago timing conversation"},

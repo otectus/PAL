@@ -1,7 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
-// Settings › Application: the compositor shortcut, sending, time awareness, backups and health, and quitting.
+// Settings › Application: the compositor shortcut, sending, provider usage limits, time awareness, backups and health, and quitting.
 ColumnLayout {
     id:application
     Layout.fillWidth:true;spacing:Theme.space4
@@ -22,6 +22,18 @@ ColumnLayout {
             Accessible.name:"Send messages with"
             onActivated:index=>{if(choices[index].value!==(App.state.settings?.sendKey||"enter"))App.rpc("settings.update",{sendKey:choices[index].value})}
         }
+    }
+    CSection {
+        title:"Provider usage limits"
+        description:"When Claude Code or Codex stops a task because a usage limit is reached, PAL keeps the reply so far and continues the same task once the provider says the limit resets, without a message from you."
+        CCheckBox {
+            objectName:"autoResume";text:"Automatically resume after provider usage limits"
+            Accessible.description:"A paused conversation says when it resumes and offers Cancel auto-resume. Turning this off cancels every pending resume."
+            checked:App.state.settings?.autoResume!==false
+            enabled:App.connected
+            onClicked:App.rpc("settings.update",{autoResume:checked})
+        }
+        CText { text:"A paused conversation shows when it resumes; the time is marked estimated when the provider gave none. Cancel auto-resume keeps a conversation paused, and a message you send replaces the automatic continuation. Turning this off cancels every pending resume; turning it on applies to the next limit.";color:Theme.muted;font.pixelSize:Theme.secondary }
     }
     TimeSettings {}
     CSection {

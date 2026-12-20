@@ -14,17 +14,17 @@ Two times travel with a message. Its received time and date decide what “tomor
 | Claude models whose reasoning belongs to the exact text before it, and Claude with prompt caching | With the first request of each message. The clock tool gives later readings |
 | Codex | With each message, as turn context; a new time never restarts the Codex process |
 | Claude Code | With each message, in the private prompt file |
-| AntiGravity | With each message. No clock tool is offered there |
+| AntiGravity | With each message, as turn context over ACP. The clock tool gives later readings |
 | Realtime voice | When the voice session begins. The clock tool gives later readings |
 | Terminal sessions PAL only links to | Never; PAL does not compose their requests |
 
-Codex and Claude Code run their own tool rounds inside a message. PAL cannot renew the reading inside those rounds; the `time_now` tool can.
+Codex, Claude Code and AntiGravity run their own tool rounds inside a message. PAL cannot renew the reading inside those rounds; the `time_now` tool can.
 
 The **Context** view of a conversation shows the zone the next message is told, and for the last request its reading, zone and source, how it was sent, whether it is renewed, and whether elapsed time was included.
 
 ## Clock tools
 
-`time_now` reads the clock, optionally in another time zone. `time_elapsed` measures from an event of the same conversation: its creation, the previous message, the last finished reply, the start of the current turn, or one message. Both are read-only, need no approval and no desktop, web or memory permission. They are offered to Ollama, API and realtime conversations (not to models with a window of 8,192 tokens or less, where each request already carries a fresh reading) and, over PAL’s tool bridge, to Codex and Claude Code. Pausing AI actions withdraws them.
+`time_now` reads the clock, optionally in another time zone. `time_elapsed` measures from an event of the same conversation: its creation, the previous message, the last finished reply, the start of the current turn, or one message. Both are read-only, need no approval and no desktop, web or memory permission. They are offered to Ollama, API and realtime conversations (not to models with a window of 8,192 tokens or less, where each request already carries a fresh reading) and, over PAL’s tool bridge, to Codex, Claude Code and AntiGravity. Pausing AI actions withdraws them.
 
 Elapsed time includes every pause. It is not a measure of work. An unknown time is reported as unknown, never as zero. If the clock was set back since an event, the interval is reported as inconsistent; after a forward jump or a sleep, the answer says so.
 

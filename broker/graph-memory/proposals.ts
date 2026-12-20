@@ -39,7 +39,8 @@ export function extractionProposals(result: ExtractionRun, observationId: string
       ...(o
         ? { object: { type: entityTypes.find(type=>type.toUpperCase()===o.kind), name: o.aliases[0] } }
         : { value: "literal" in a.object ? a.object.literal : null }),
-      qualifiers: a.qualifiers,
+      // A provider's strict schema has every registered qualifier present: null means it does not apply.
+      qualifiers: Object.fromEntries(Object.entries(a.qualifiers).filter(([, value]) => value !== null)),
       polarity: a.polarity,
       modality: a.modality,
       epistemic_type: a.epistemicType,

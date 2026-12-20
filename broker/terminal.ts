@@ -2,9 +2,11 @@ import { spawn } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { request } from './client.ts';
 import { cliBypassArgs } from './permissions.ts';
+import { providerExecutable } from './providers.ts';
 import type { Provider } from './types.ts';
-const [provider,...args]=process.argv.slice(2);
-if(!['codex','claude'].includes(provider)){console.error('Usage: pal terminal codex|claude [CLI arguments]');process.exit(2);}
+const [rawProvider,...args]=process.argv.slice(2);
+const provider = rawProvider === 'agy' ? 'antigravity' : rawProvider;
+if(!['codex','claude','antigravity'].includes(provider)){console.error('Usage: pal terminal codex|claude|antigravity [CLI arguments]');process.exit(2);}
 let address='';
 try{
   const clients=await request('windows.list');let pid=process.ppid;
@@ -26,7 +28,7 @@ try {
     try { bypass = (await request('state')).settings?.bypassCliPermissions === true; } catch {}
   }
 }
-const child=spawn(provider,[...(bypass ? cliBypassArgs(provider as Provider) : []), ...args],{stdio:'inherit'});
+const child=spawn(providerExecutable(provider as 'codex'|'claude'|'antigravity'),[...(bypass ? cliBypassArgs(provider as Provider) : []), ...args],{stdio:'inherit'});
 child.on('error',e=>console.error(e.message));
 for(const signal of ['SIGINT','SIGTERM'] as const)process.on(signal,()=>child.kill(signal));
 child.on('close',async code=>{if(id)await request('session.linkEnded',{id}).catch(()=>{});process.exitCode=code??1;});

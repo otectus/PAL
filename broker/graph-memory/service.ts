@@ -19,7 +19,7 @@ import { ServiceVectorRepository, vectorConfig, vectorConfigId, type VectorProje
 import { QdrantVectorRepository } from "./adapters/qdrant.ts";
 import { ApiExtractionAdapter, RoutedExtractionAdapter, googleEmbeddings } from './adapters/api.ts';
 import { ProviderCredentials } from '../credentials.ts';
-import { OllamaExtractionAdapter, ExtractionPolicyError } from "./adapters/ollama.ts";
+import { OllamaExtractionAdapter, ExtractionPolicyError, extractionFailureCode } from "./adapters/ollama.ts";
 import { LiveWorkspaceState } from "./adapters/live.ts";
 import { HyprlandCollector } from "./adapters/hyprland.ts";
 import { KittyCollector } from "./adapters/kitty.ts";
@@ -93,11 +93,17 @@ export class MemoryService {
   controller = new AbortController();
   notify: (event: Row) => void;
   lastError = "";
+  /** Why the last extraction attempt failed; empty once one succeeds. */
+  extractionError = "";
+  /** Why the last memory review round failed; empty once one completes. */
+  reviewError = "";
   /** Why the last housekeeping tick stopped early; the next tick retries. */
   maintenanceError = "";
   /** Why background embedding last failed; it tries again a minute later. */
   embeddingError = "";
   embeddingRetryAt = 0;
+  /** Why the latest projection attempt failed per backend; cleared once a job succeeds. */
+  projectionErrors: { graph: string; vector: string } = { graph: "", vector: "" };
   /** Each server's embedding space for the configured model, with its vector size. */
   spaces = new Map<string, { model: string; at: number; dimension: number; fingerprint: string }>();
   /** Set once no vector stored as JSON text remains to repack. */
@@ -162,6 +168,9 @@ export class MemoryService {
     const extractionChanged = ["host", "extraction_model", "extraction_provider", "extraction_connection_id", "allow_cloud_extraction"].some(
       (key) => (this.configuration as any)[key] !== (p as any)[key],
     );
+    const embeddingChanged = ["host", "embedding_model", "embedding_provider", "embedding_connection_id", "embedding_dimensions", "embedding_pooling", "allow_cloud_embedding"].some(
+      (key) => (this.configuration as any)[key] !== (p as any)[key],
+    );
     const settings=await this.canonical.call("curation_settings");
     if(settings.revision>=this.reviewSettings.revision)this.reviewSettings=settings;
     this.configuration = { ...p };
@@ -177,6 +186,8 @@ export class MemoryService {
     // A new server or embedding model starts a new space; background embedding begins at once.
     this.spaces.clear();
     this.embeddingRetryAt = 0;
+    if (embeddingChanged)
+      await this.canonical.call("outbox_retry", { backend: "vector" });
     const current = await this.canonical.call("policy_get");
     if (
       current.policy.enabled !== p.enabled ||
@@ -495,7 +506,7 @@ export class MemoryService {
     const key = config && active && vectorConfigId(config) === vectorConfigId(active) ? palEnv('VECTOR_API_KEY') || '' : '';
     const repo: VectorProjection = config ? new ServiceVectorRepository(config, fingerprint, dimension, this.vectorDirectory, key)
       : new QdrantVectorRepository({endpoint:qdrantEndpoint,apiKey:qdrantEndpoint===currentQdrant?await this.secret('qdrant'):'',
-          collectionPrefix:'cere_' + fingerprint.slice(0,12),dimension,distance:'Cosine',requestTimeoutMs:1000});
+          collectionPrefix:'cere_' + fingerprint.slice(0,12),dimension,distance:'Cosine',requestTimeoutMs:5000});
     try {
       await repo.initialize(signal);
       manifest.prepare('INSERT OR IGNORE INTO targets VALUES(?,?)').run(fingerprint, JSON.stringify(config || {engine:'qdrant',endpoint:qdrantEndpoint}));
@@ -637,8 +648,10 @@ export class MemoryService {
         }
       }
       await this.canonical.call("finish_job", { id: job.id });
+      if (this.projectionErrors) this.projectionErrors[backend] = "";
       return true;
-    } catch {
+    } catch (error: any) {
+      if (this.projectionErrors) this.projectionErrors[backend] = String(error?.message || error).slice(0, 200);
       await this.canonical.call("finish_job", {
         id: job.id,
         error: "BACKEND_UNAVAILABLE",
@@ -753,16 +766,18 @@ export class MemoryService {
       await this.canonical.call('apply_extraction',{id:run.id,proposals,coverage:{start:chunk.start,end:chunk.end,total:chunk.total},
         identity:{model:result.model,digest:result.modelDigest,endpoint:result.endpointClass,...(result.taskRoute?{route:result.taskRoute.fingerprint,connection:result.taskRoute.connectionRef,output_mode:result.outputMode}:{})},
         prompt_version:result.promptVersion,parser_version:result.parserVersion},fence);
+      this.extractionError = "";
     } catch (error) {
       // Route and consent denials are terminal until configuration changes; they are not outages.
       const denied = error instanceof ExtractionPolicyError ? error.code : ['LOCAL_ONLY_ROUTE','CLOUD_TASK_DISABLED','UNKNOWN_PROCESSING'].includes((error as any)?.code)?(error as any).code:undefined;
+      // The run keeps why it failed (the provider refused the request, timed out, ran out of output...), so a
+      // provider that stops accepting PAL's requests shows in health and on the run rather than as a generic error.
+      const raw = (error as any)?.code, code = denied ?? (typeof raw === 'string' && /^[A-Z][A-Z_]*$/u.test(raw) ? raw : extractionFailureCode(error));
       await this.canonical
-        .call("extraction_result", denied ? { id: run.id, denied } : {
-          id: run.id,
-          error: "MODEL_UNAVAILABLE_OR_INVALID",
-        })
+        .call("extraction_result", denied ? { id: run.id, denied } : { id: run.id, error: code })
         .catch(() => {});
-      this.lastError = denied ? "EXTRACTION_DENIED" : "EXTRACTION_RETRYABLE";
+      // A run superseded while it ran was not a failure: it is extracted again under the new epochs.
+      if (code !== "SOURCE_CHANGED") this.extractionError = denied ? "EXTRACTION_DENIED" : code;
     }
   }
   // Housekeeping owns its own timer slot: projection timeouts and model loads
@@ -787,7 +802,7 @@ export class MemoryService {
       const summaryTurn=pf.consolidation&&pf.mode==='automatic'&&this.workRound%4===0;
       if(summaryTurn&&await this.review.synthesize(this.reviewSettings,guard))return;
       await this.review.process(guard);
-    })().catch(e=>{if(!guard.aborted)this.lastError=errorCode(e);}).finally(()=>{this.reviewWork=undefined;});
+    })().then(()=>{this.reviewError='';},e=>{if(!guard.aborted)this.reviewError=errorCode(e);}).finally(()=>{this.reviewWork=undefined;});
   }
   static readonly projectionBatch = 50;
   static readonly projectionBudgetMs = 400;
@@ -1127,13 +1142,14 @@ export class MemoryService {
       return {
         ...(await this.canonical.call("health")),
         curation:{mode:this.reviewSettings.profile.mode,revision:this.reviewSettings.revision,model:this.reviewSettings.profile.reviewModel?.modelId,
-          allow_cloud_curation:this.reviewSettings.profile.allowCloudCuration,busy:!!this.reviewWork},
+          allow_cloud_curation:this.reviewSettings.profile.allowCloudCuration,busy:!!this.reviewWork,error:this.reviewError},
         extraction_model: this.reviewSettings.profile.overrides.extract?.modelId||this.configuration.extraction_model,
         extraction_provider: this.configuration.extraction_provider || 'ollama',
         embedding_model: this.configuration.embedding_model,
         embedding_provider: this.configuration.embedding_provider || 'ollama',
-        extraction_error: this.lastError,
+        extraction_error: this.extractionError || this.lastError,
         embedding_error: this.embeddingError,
+        projection_errors: { ...this.projectionErrors },
         maintenance_error: this.maintenanceError,
         workspace: this.liveSnapshot(),
         collectors: this.collectors.length,

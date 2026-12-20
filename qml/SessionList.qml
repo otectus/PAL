@@ -2,6 +2,8 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 import "Labels.js" as Labels
+import "TimeText.js" as TimeText
+import "UsageLimit.js" as UsageLimit
 
 ColumnLayout {
     id:list
@@ -132,7 +134,9 @@ ColumnLayout {
     // Results of delegated sessions that this conversation has not been told about yet.
     function statusLabel(session) {
         const waiting=session.pendingUpdates||0
-        return activityLabel(session)+(waiting?" · "+waiting+(waiting===1?" result waiting":" results waiting"):"")
+        // Paused at the provider's usage limit: say when it resumes rather than "interrupted".
+        const limited=UsageLimit.status(session,Date.now(),TimeText.twelveHours(App.state.settings?.time?.clockFormat||"system"),Qt.locale().amText,Qt.locale().pmText)
+        return (limited&&!pendingInputCount(session)?limited:activityLabel(session))+(waiting?" · "+waiting+(waiting===1?" result waiting":" results waiting"):"")
     }
     function activityLabel(session) {
         const pending=pendingInputCount(session),active=activeAgentCount(session)
@@ -211,12 +215,13 @@ ColumnLayout {
                 sessionViewport.positionViewAtIndex(sessionViewport.currentIndex,ListView.Contain)
                 Qt.callLater(()=>{if(sessionViewport.currentItem)sessionViewport.currentItem.focusActions()})
             }
-            width:sessionViewport.width-(sessionViewport.contentHeight>sessionViewport.height?Theme.minimumTarget:0);height:list.compact?Theme.rowDetailHeight:Theme.sessionRowHeight
+            width:sessionViewport.width-(sessionViewport.contentHeight>sessionViewport.height?Theme.minimumTarget:0);height:list.compact?Theme.rowDetailHeight:sessionRow.topPadding+sessionRow.implicitContentHeight+sessionRow.bottomPadding
             CButton {
                 id:sessionRow
                 objectName:"session_"+sessionDelegate.modelData.id
                 anchors.left:parent.left;anchors.right:parent.right;anchors.top:parent.top
                 height:sessionDelegate.height
+                bottomPadding:list.compact?Theme.space2:Theme.space3
                 activeFocusOnTab:false;focusPolicy:Qt.NoFocus
                 text:sessionDelegate.modelData.title||"Untitled session";quiet:true
                 primary:App.selectedId===sessionDelegate.modelData.id || (sessionViewport.activeFocus && sessionViewport.currentIndex===sessionDelegate.index)
@@ -285,7 +290,7 @@ ColumnLayout {
         CButton { text:qsTr("Retry");quiet:true;enabled:App.connected && list.listRequest<0;onClicked:list.refresh(!list.retryAppend) }
     }
     CText { visible:list.error.length>0;text:list.error;color:Theme.danger;font.pixelSize:Theme.secondary }
-    CButton { Layout.fillWidth:true;quiet:true;alignLeft:true;iconName:"sessions";implicitHeight:list.compact?Theme.compactHeight:Theme.controlHeight;text:list.historyExpanded?"Hide terminal history":"Import terminal session";help:"Continue a completed Codex or Claude conversation";onClicked:list.historyExpanded=!list.historyExpanded }
+    CButton { Layout.fillWidth:true;quiet:true;alignLeft:true;iconName:"sessions";implicitHeight:list.compact?Theme.compactHeight:Theme.controlHeight;text:list.historyExpanded?"Hide terminal history":"Import terminal session";help:"Continue a completed Codex, Claude or AntiGravity conversation";onClicked:list.historyExpanded=!list.historyExpanded }
     ColumnLayout {
         visible:list.historyExpanded;Layout.fillWidth:true;spacing:Theme.space2
         CText { text:list.historyRequest>=0?"Loading history…":"Continue a completed conversation.";color:Theme.muted;font.pixelSize:Theme.caption }
@@ -293,6 +298,7 @@ ColumnLayout {
             Layout.fillWidth:true;spacing:Theme.space2
             CButton { text:"Codex";Layout.fillWidth:true;enabled:list.historyRequest<0&&App.connected;onClicked:{list.error="";list.historyRequest=App.rpc("session.history",{provider:"codex"})} }
             CButton { text:"Claude";Layout.fillWidth:true;enabled:list.historyRequest<0&&App.connected;onClicked:{list.error="";list.historyRequest=App.rpc("session.history",{provider:"claude"})} }
+            CButton { text:"AntiGravity";Layout.fillWidth:true;enabled:list.historyRequest<0&&App.connected;onClicked:{list.error="";list.historyRequest=App.rpc("session.history",{provider:"antigravity"})} }
         }
         PageScroll { visible:list.history.length>0;Layout.fillWidth:true;Layout.preferredHeight:Math.min(Theme.editorTall,list.height*.35);Repeater { model:list.history;CActionRow { required property var modelData;Layout.fillWidth:true;text:modelData.title;detail:modelData.cwd||"Continue this conversation";onClicked:{importSession.imported=modelData;importSession.open()} } } }
     }

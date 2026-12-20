@@ -128,3 +128,11 @@ test('RC-04 only edits outside ignored folders reach the broker, with their wall
   assert.deepEqual(seen,['src/main.ts'],'build output is never reported');
   assert.ok(times[0]>=before-50&&times[0]<=Date.now(),'the time is when the edit was seen, not when it settled');
 });
+test('default modding runtime and generated directories are pruned from file watches',async t=>{
+  const root=await fixture(t);
+  for(const dir of ['run','runs','run-client','run-server','run-data','out','.worktrees','.port-work','.extract','.decompiled','src'])await mkdir(join(root,dir));
+  const state=new TelemetryState({...telemetryDefaults,roots:[root]}),files=new Files(state);
+  await files.start();t.after(()=>files.stop());
+  for(const dir of ['run','runs','run-client','run-server','run-data','out','.worktrees','.port-work','.extract','.decompiled'])assert.equal(files.directories.has(join(root,dir)),false,`${dir} must be pruned`);
+  assert.equal(files.directories.has(join(root,'src')),true);
+});

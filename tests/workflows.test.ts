@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Workflows } from '../broker/workflows.ts';
+import { Workflows, boundObservedCommand } from '../broker/workflows.ts';
 import type { Core } from '../broker/core.ts';
 import type { Message, Session } from '../broker/types.ts';
 
@@ -325,4 +325,31 @@ test('RC-04 a passing check is out of date once files change after it, wherever 
   assert.equal(restarted.editEvidence(f.project).observable,false);
   delete (f.core as any).telemetry;
   assert.equal(restarted.editEvidence(f.project).observable,false);
+});
+
+test('boundObservedCommand bounds JSON UTF-8 byte length across escapes, multi-byte UTF-8, and surrogate pairs',async t=>{
+  const f=await fixture(t);
+  const shortCmd='git status --short';
+  assert.equal(boundObservedCommand(shortCmd),shortCmd);
+
+  const escapedUnder7k='echo "a\\b\nc\td\x00" '.repeat(350);
+  assert.ok(escapedUnder7k.length<7000);
+  assert.ok(Buffer.byteLength(JSON.stringify({command:escapedUnder7k}))>8_000);
+
+  const escapedOver7k='echo "a\\b\nc\td\x00" '.repeat(600);
+  assert.ok(escapedOver7k.length>7000);
+
+  const multilingual=('python3 -c \'print("ñáéíóú 中文文本\\n")\'\n').repeat(300);
+  assert.ok(multilingual.length>7000);
+  assert.ok(Buffer.byteLength(JSON.stringify({command:multilingual.slice(0,7000)}))>8_000);
+
+  const emojis='😀'.repeat(3000);
+
+  for(const cmd of [shortCmd,escapedUnder7k,escapedOver7k,multilingual,emojis]){
+    const bounded=boundObservedCommand(cmd);
+    assert.ok(bounded.length>0);
+    assert.ok(Buffer.byteLength(JSON.stringify({command:bounded}))<=8_000);
+    assert.ok(!/[\uD800-\uDBFF]$/.test(bounded),'must not end with an unpaired high surrogate');
+    assert.doesNotThrow(()=>f.workflows.observeAction('source','Provider-reported command',{command:bounded},{exitCode:0}));
+  }
 });

@@ -22,12 +22,12 @@ export type PingOutcome = {
   status: 'completed' | 'failed' | 'interrupted'; error?: string;
   reply?: string; replyMessageId?: string; replyTruncated?: boolean; elapsedMs: number;
 };
-export type FollowUp = { provider: 'codex' | 'claude' | ApiProvider; prompt: string; model?: string; effort?: string };
+export type FollowUp = { provider: 'codex' | 'claude' | 'antigravity' | ApiProvider; prompt: string; model?: string; effort?: string };
 export type Ping = {
   id: string; parentId: string; parentTurnId?: string; childId: string;
   /** The child turn this record follows, once known. */
   childTurnId?: string;
-  provider: 'codex' | 'claude' | ApiProvider; title: string;
+  provider: 'codex' | 'claude' | 'antigravity' | ApiProvider; title: string;
   tool: 'sessions.start' | 'sessions.send';
   /** The first 500 characters of the dispatched prompt. */
   prompt: string;
@@ -173,7 +173,7 @@ export class DelegationPings {
 
   /** Before a delegated turn is dispatched, so a child that finishes before send() returns is not missed. */
   register(parent: Session, child: Session, tool: string, args: { prompt: string; followUp?: FollowUp }): Ping | undefined {
-    if (!this.core.settings.delegationUpdates || (child.provider === 'ollama' || child.provider === 'antigravity')) return undefined;
+    if (!this.core.settings.delegationUpdates || child.provider === 'ollama') return undefined;
     const list = this.list(parent.id);
     // A busy child refuses sessions_send, so an earlier registration for it can only be stale.
     for (const ping of list) if (ping.childId === child.id && ping.state === 'registered') Object.assign(ping, { state: 'dropped', reason: 'Superseded by a newer delegated turn' });
@@ -292,6 +292,8 @@ export class DelegationPings {
     let parent: Session;
     try { parent = core.store.session(parentId); } catch { this.forget(parentId); return; }
     if (busy(parent) || (parent.status !== 'idle' && parent.status !== 'error' && parent.status !== 'interrupted')) return;
+    // A parent paused at a provider usage limit takes its updates once its own task has continued (broker/quota.ts).
+    if (core.quota.pending(parentId)) return;
     const ready = this.ready(parentId);
     if (!ready.length) return;
     const refusal = this.refusal(parent);

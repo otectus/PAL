@@ -6,6 +6,7 @@ import { apiJson, apiTextRequest, type ApiAccess } from '../api-providers.ts';
 import type { CompatibleEndpoint } from '../types.ts';
 import { isCloudModel } from '../ollama.ts';
 import { emptyCapabilities, type ProviderTaskResponse, type ResolvedTaskRoute, type StructuredTaskRequest, type TaskModelCapabilities, type TaskOutputMode, type TaskProviderAdapter } from './task-models.ts';
+import { claudeSchema } from './structured-output.ts';
 
 type DispatchRoute = ResolvedTaskRoute & { access?:()=>ApiAccess; key(): string; dialect?: 'chat_completions' | 'responses'; runtimeModelId?: string };
 
@@ -66,12 +67,14 @@ class AnthropicTaskAdapter implements TaskProviderAdapter {
   describe() { return capabilities({ json_schema: 'supported', tool: 'supported', json_object: 'unknown' }); }
   async generate(route: DispatchRoute, request: StructuredTaskRequest<unknown>, mode: TaskOutputMode, repair: boolean, signal: AbortSignal, beforeNetworkAttempt: () => Promise<void>): Promise<ProviderTaskResponse> {
     const body: any = { model: route.runtimeModelId ?? route.modelId, max_tokens: request.maxOutputTokens, system: systemContent(request, mode), messages: [{ role: 'user', content: repairInput(request, repair) }] };
-    if (mode === 'json_schema') body.output_config = { format: { type: 'json_schema', schema: request.jsonSchema } };
+    // Claude refuses bounds and open objects in a strict schema; the reply is still validated against the full contract.
+    const schema = mode === 'json_schema' || mode === 'tool' ? claudeSchema(request.jsonSchema as Record<string, any>) : undefined;
+    if (mode === 'json_schema') body.output_config = { format: { type: 'json_schema', schema } };
     else if (mode === 'tool') {
       // Newer models refuse a forced tool; there the instruction and the strict schema say the same.
       const forced = claudeRules(body.model).forcedTool;
       if (!forced) body.system += '\nReturn the result only by calling submit_memory_task once.';
-      Object.assign(body, { tools: [{ name: 'submit_memory_task', description: 'Return the requested structured data.', input_schema: request.jsonSchema, strict: true }], tool_choice: { ...(forced ? { type: 'tool', name: 'submit_memory_task' } : { type: 'auto' }), disable_parallel_tool_use: true } });
+      Object.assign(body, { tools: [{ name: 'submit_memory_task', description: 'Return the requested structured data.', input_schema: schema, strict: true }], tool_choice: { ...(forced ? { type: 'tool', name: 'submit_memory_task' } : { type: 'auto' }), disable_parallel_tool_use: true } });
     }
     const result = await apiJson('anthropic', apiAccess(route), 'messages', body, signal, {}, 2 * 1024 * 1024, beforeNetworkAttempt);
     const content = Array.isArray(result.content) ? result.content : [];

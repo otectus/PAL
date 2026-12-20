@@ -42,6 +42,13 @@ createInterface({input:process.stdin}).on('line',line=>{
         event('turn/completed',{turn:{id:`turn-${turn}`,status:'completed'}});
         actingTimers.push(setTimeout(()=>event('error',{willRetry:false,error:{message:'Fixture adjacent connection fault'}}),100));
       },1400));
+    }else if(prompt==='usage-limit-check'){
+      // The account's five-hour window is used up: Codex keeps the reply so far and fails the turn at its usage limit.
+      event('item/completed',{item:{id:`reply-${turn}`,type:'agentMessage',text:'Edited the file; running the checks next.'}});
+      event('account/rateLimits/updated',{rateLimits:{limitId:'codex',primary:{usedPercent:100,windowDurationMins:300,resetsAt:Math.floor(Date.now()/1000)+2*3600}}});
+      const error={message:'You’ve hit your usage limit. Try again later.',codexErrorInfo:'usageLimitExceeded'};
+      event('error',{threadId:'fixture-thread',turnId:`turn-${turn}`,willRetry:false,error});
+      event('turn/completed',{threadId:'fixture-thread',turn:{id:`turn-${turn}`,status:'failed',error}});
     }else if(prompt==='acting-error'){
       actingTimers.push(setTimeout(()=>event('turn/completed',{turn:{id:`turn-${turn}`,status:'failed',error:{message:'Fixture failure'}}}),1400));
     }else if(prompt==='questions'){

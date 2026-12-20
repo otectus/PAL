@@ -9,7 +9,7 @@ PAL is a native desktop companion for Arch Linux and Hyprland. One window holds 
 
 The compact panel beside PAL, and the expanded workspace. The [screenshot gallery](screenshots/README.md) shows the rest; its conversations are scripted demo content.
 
-**Current version:** desktop and Android source **2.0.3** ([what changed](CHANGELOG.md#203---2026-11-26)). The published phone app is [PAL Mobile 2.0.2](#on-your-phone).
+**Current version:** desktop and Android source **2.0.4** ([what changed](CHANGELOG.md#204---2026-12-20)). The published phone app is [PAL Mobile 2.0.2](#on-your-phone).
 
 **Contents:** [What it does](#what-it-does) · [Install](#install) · [First steps](#first-steps) · [Conversations](#conversations) · [Workbench](#workbench) · [Research](#research-documents-and-recordings) · [Phone](#on-your-phone) · [Memory](#memory-and-web-search) · [Companion](#the-companion) · [Permissions](#permissions-and-privacy) · [Documentation](#documentation) · [Development](#development)
 
@@ -96,6 +96,7 @@ In Dolphin, **Start PAL Conversation Here** on a folder opens a new session ther
 - **More** (⋯) beside Send holds the rest: model, handoff, context, the clock, style, export, documents and transcription.
 - **Branch** and **Handoff** start another conversation from an editable draft. Nothing is sent until you submit it.
 - A Codex or Claude task that a conversation started reports back by itself when it finishes.
+- A Codex or Claude Code task that a usage limit stops continues by itself once the limit resets. [Usage limits](docs/GUIDE.md#conversations-and-the-desktop)
 - **Temporary** conversations keep their transcript in memory only.
 - **Project workflows** hold a capsule of goals and decisions, sixteen reviewed recipes, and schedules. [Sessions and workflows](docs/GUIDE.md#sessions-workflows-and-companion-tools)
 - Assistants are told the current date, time and zone, and how long ago earlier messages were. [Time awareness](docs/time-awareness.md)

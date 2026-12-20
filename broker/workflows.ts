@@ -74,6 +74,31 @@ const capsuleFields = ['decisions','constraints','questions','nextSteps'] as con
 const sourceRoles:SourceRole[] = ['observed','user-confirmed','model-suggestion'];
 const recipeStoreKey = 'workflow:recipe-definitions';
 const resultStoreKey = 'workflow:results';
+const observedArgsLimit = 8_000;
+/**
+ * Truncates `command` so `stable({ command })` fits within `maxArgsBytes` UTF-8 bytes
+ * (accounting for JSON escaping and multi-byte UTF-8), without splitting a UTF-16 surrogate pair.
+ */
+export function boundObservedCommand(command: string, maxArgsBytes = observedArgsLimit): string {
+  const maxValueBytes = maxArgsBytes - Buffer.byteLength('{"command":}');
+  if (maxValueBytes < 2) return '';
+  if (Buffer.byteLength(JSON.stringify(command)) <= maxValueBytes) return command;
+  const cut = (n: number) => {
+    let end = n;
+    if (end > 0 && end < command.length) {
+      const prev = command.charCodeAt(end - 1), next = command.charCodeAt(end);
+      if (prev >= 0xD800 && prev <= 0xDBFF && next >= 0xDC00 && next <= 0xDFFF) end--;
+    }
+    return command.slice(0, end);
+  };
+  let lo = 0, hi = Math.min(command.length, maxValueBytes - 2);
+  while (lo < hi) {
+    const mid = (lo + hi + 1) >> 1;
+    if (Buffer.byteLength(JSON.stringify(cut(mid))) <= maxValueBytes) lo = mid;
+    else hi = mid - 1;
+  }
+  return cut(lo);
+}
 const text = (value:unknown,label:string,max=20_000) => {
   if(typeof value!=='string'||value.length>max||value.includes('\0'))throw new Error(`Invalid ${label}`);
   return value.trim();
@@ -438,7 +463,7 @@ export class Workflows {
     const excerpt=()=>{const plain=message.text.replace(/```[\s\S]*?```/g,' ').replace(/[*_`#>]+/g,'').replace(/^\s*[-+]\s+/gm,'').replace(/\s+/g,' ').trim();return plain.length>300?plain.slice(0,299)+'…':plain;};
     const value=text(p.text??excerpt(),'task',2_000);if(!value)throw new Error('Describe the task');
     // A delegation update is user-role text PAL wrote, so it is an observation, not the user's request.
-    const origin:TaskOrigin=message.role==='assistant'?'model-suggestion':message.role==='user'&&message.kind!=='delegation'?'user':'observed',time=Date.now();
+    const origin:TaskOrigin=message.role==='assistant'?'model-suggestion':message.role==='user'&&message.kind!=='delegation'&&message.kind!=='continuation'?'user':'observed',time=Date.now();
     const task:CapsuleTask={id:randomUUID(),text:value,state:'proposed',origin,sources:[{messageId:message.id,sessionId:session.id,sourceRole:origin==='model-suggestion'?'model-suggestion':'observed'}],files:[],revision:'1',created:time,updated:time};
     const next:Capsule={...current,tasks:[...tasks,task],nextSteps:openTasks(tasks).map(item=>item.text),revision:String(BigInt(current.revision)+1n),updated:time};
     this.core.store.set(key,next);this.core.changed();
@@ -654,7 +679,7 @@ export class Workflows {
   private reviewVerification(p:any) {
     const session=this.session(p.sessionId);if(p.reviewed!==true)throw new Error('Review the exact check before marking its observed exit as verification');
     const name=text(p.name,'check name',200),label=text(p.label||p.name,'check label',200),args=p.args??null;if(!name||!label)throw new Error('Verification check needs a name and label');
-    if(Buffer.byteLength(stable(args))>8_000)throw new Error('Verification check arguments are too large');
+    if(Buffer.byteLength(stable(args))>observedArgsLimit)throw new Error('Verification check arguments are too large');
     const token=randomUUID();this.verificationReviews.set(token,{sessionId:session.id,name,argsDigest:digest(args),label,expires:Date.now()+10*60_000});return {token,sessionId:session.id,name,args,label,expires:Date.now()+10*60_000};
   }
   private async runVerification(p:any){
@@ -689,7 +714,7 @@ export class Workflows {
     const exitCode=raw.exitCode;if(exitCode!==undefined&&(!Number.isInteger(exitCode)||Math.abs(exitCode as number)>65535))throw new Error('Invalid observed exit code');
     const candidate=raw.outputPaths??raw.paths??[],paths=stringList(candidate,'output paths',50);for(const path of paths)if(!isAbsolute(path))throw new Error('Observed output paths must be absolute');
     if(exitCode===undefined&&!paths.length)throw new Error('Observed action needs an exit code or output path');
-    const observedArgs=args??null;if(Buffer.byteLength(stable(observedArgs))>8_000)throw new Error('Observed action arguments are too large');
+    const observedArgs=args??null;if(Buffer.byteLength(stable(observedArgs))>observedArgsLimit)throw new Error('Observed action arguments are too large');
     let reviewed:undefined|{label:string};
     if(raw.verificationToken!==undefined){
       if(typeof raw.verificationToken!=='string')throw new Error('Invalid verification review token');

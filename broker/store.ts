@@ -5,6 +5,7 @@ import { paths, privateDir } from './paths.ts';
 import { defaultSettings } from './types.ts';
 import { storedTimeSettings } from './time.ts';
 import { assistantIdentity, defaultAssistantName, defaultPersonality, formerPalPersonality, legacyDefaultPersonality } from './personality.ts';
+import { quotaView } from './quota.ts';
 import type { Session, Message, Settings, SessionFolder, AgentActivity } from './types.ts';
 const activeAgent=(agent:AgentActivity)=>['starting','running','waiting'].includes(agent.status);
 function withoutRetiredAvatarAppearance(value: unknown): unknown {
@@ -23,6 +24,9 @@ export function snapshotRow(s:Session,full:boolean):Session {
   // session.hydrate; active/temporary status never opts a large draft into every snapshot.
   if (!full) s = {...s, draft: '', draftAttachments: [], view: undefined, draftIncluded: false} as Session;
   else s = {...s, draftIncluded: true} as Session;
+  // A usage-limit wait keeps its authority and request references to itself; clients see when it resumes. The key is
+  // always present: the desktop's session list merges each new row into the old one, so an absent key would keep a stale wait.
+  { const { quotaWait, ...rest } = s; s = { ...rest, quotaWait: quotaView(quotaWait) ?? null } as unknown as Session; }
   if(!s.agents?.length)return s;
   const busy=['starting','working','waiting','stopping'].includes(s.status);
   const agents=(full||busy?s.agents:s.agents.filter(activeAgent)).map(a=>{

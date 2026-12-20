@@ -57,7 +57,8 @@ export interface GraphRepository {
   close(): Promise<void>;
 }
 
-export type ArtifactKind = 'statement' | 'derived_summary' | 'assertion' | 'episode_summary' | 'topic_summary' | 'entity_description' | 'conversation' | 'saved' | 'episode' | 'topic';
+export const ARTIFACT_KINDS = ['statement', 'derived_summary', 'assertion', 'episode_summary', 'topic_summary', 'entity_description', 'conversation', 'saved', 'episode', 'topic'] as const;
+export type ArtifactKind = (typeof ARTIFACT_KINDS)[number];
 export type VectorDistance = 'Cosine' | 'Dot' | 'Euclid' | 'Manhattan';
 
 /** The payload is deliberately text-free; PAL hydrates text from canonical storage. */

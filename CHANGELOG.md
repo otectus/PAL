@@ -4,6 +4,21 @@ Notable changes to PAL, the desktop application and its broker, and to PAL Mobil
 
 ## [Unreleased]
 
+## [2.0.4] - 2026-12-20
+
+### Added
+
+- **AntiGravity ACP integration.** AntiGravity sessions connect over ACP (`agy acp`) with persistent sessions, streaming thinking/planning steps, tool diffs and subagent activity, native PNG/JPEG/WebP image attachments, interactive tool approval prompts (`session/request_permission`), PAL MCP tools for saved conversations, session history import (`session/list`), native conversation forking (`session/fork`), and quota monitoring (`agy usage --json`) for automatic resume. Added `tools/check-antigravity-protocol.ts` to verify the installed CLI against the ACP protocol and model/quota commands.
+- **Usage limits.** When Claude Code or Codex stops a task because a usage limit is reached, PAL keeps the reply and the work so far, says when it continues (for example **Claude Code usage limit reached · Resumes at 3:00 PM**, marked *estimated* when the provider gave no usable time), and then continues the same task in the same session by itself. That happens with PAL's windows closed, while the phone is away, and after the computer slept through the reset or PAL restarted. If the provider had not recorded your message before the limit stopped it, PAL sends that message once instead; a continuation that a restart cut short is checked with the provider before anything is sent again. The conversation, the session list, the phone and a notification say when it resumes. **Cancel auto-resume**, on the desktop or the phone, keeps the conversation paused, and a message you send takes the continuation's place. **Settings → Application → Automatically resume after provider usage limits** is on by default and also in the desktop settings of a phone with full access; turning it off cancels every pending resume. A delegated task waits on its parent's card and reports back when it finishes. Limits that waiting cannot clear, such as required usage credits or a spending cap, and the limits of API accounts and Ollama end the turn as before. [How it works](docs/GUIDE.md#conversations-and-the-desktop)
+
+### Fixed
+
+- **Memory.** Extraction with a Claude API account works again. Since desktop 0.1.6, Claude refused every extraction request because of the schema PAL sent with it, so no facts were extracted from anything said since then, and memory health reported only that the model was unavailable or its output invalid. PAL now sends Claude a schema within its documented limits, sends OpenAI and Gemini the same simpler schema, and asks again without one if a provider still refuses it. Claude and OpenAI extraction may use 16,384 output tokens, room for the reasoning current models do before answering, and an extraction request may take two minutes. Messages left waiting are extracted once this version runs.
+- **Memory.** A failed extraction says why. Each waiting or failed run keeps its reason (the provider refused the request or the key, was unreachable or busy, the request timed out, ran out of output or was declined, or the reply was unusable), memory health counts them by reason, and the extraction error clears once an extraction succeeds. A failed memory review is reported as a review error, not as an extraction error.
+- **Memory.** One extracted fact that memory's rules do not allow, such as a tool said to work on a project, no longer discards the other facts found in the same message. A quotation that is not in the message still rejects them all.
+- **Memory.** Messages whose extraction an earlier version left half done are extracted again. Before 0.1.6, a run whose facts failed to save was set aside, and nothing took it up again.
+- **Memory.** An extracted fact about you needs your own "I", "me" or "my" (or your name) in its quotation before it can be accepted. A letter inside a word was enough, so an instruction such as "Build the docs for PAL" could pass that check, while "I prefer pytest" was held for review when the extraction model called you "user".
+
 ## [2.0.3] - 2026-11-26
 
 ### Added

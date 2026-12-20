@@ -19,7 +19,7 @@ Rectangle {
     // Standalone cards (for example a pinned reply) leave this unset.
     property var verticalViewport: null
     property string contextCode: ""
-    readonly property bool conversational: message.role !== "tool" && !workbench && !delegation
+    readonly property bool conversational: message.role !== "tool" && !workbench && !palNote
     readonly property bool speechActive: ["preparing", "speaking"].indexOf(App.state.speech?.state) >= 0 || (App.state.speech?.queued || 0) > 0
     function openActions(position, source, x, y) {
         contextCode = message.role === "tool" || workbench ? "" : App.messageCodeAt(body.textDocument, position)
@@ -36,6 +36,9 @@ Rectangle {
     readonly property bool noProgress: message.role==="tool"&&String(message.text||"").startsWith("No progress detected\n")
     // PAL's own Delegation update (broker/delegation-pings.ts): a user-role row, but never the user's words.
     readonly property bool delegation: message.kind==="delegation"
+    // PAL's note of the message it sent to continue a task after a provider usage limit (broker/quota.ts): PAL's words too.
+    readonly property bool continuation: message.kind==="continuation"
+    readonly property bool palNote: delegation || continuation
     // A Workbench row is PAL's own record of a change set, artifact or run: plain text, never the model's words.
     readonly property bool workbench: message.role==="workbench"
     property bool initiallyCollapsed: message.role === "tool" && !noProgress
@@ -64,20 +67,20 @@ Rectangle {
         function onThemeChanged() { body.scheduleFormat() }
     }
     Accessible.role: Accessible.Grouping
-    Accessible.name: (card.workbench ? "Workbench" : card.delegation ? App.assistantName + " delegation update" : card.message.role === "user" ? "Your message" : card.noProgress ? "No progress warning" : card.message.role === "tool" ? "Tool activity" : App.assistantName + " reply")
+    Accessible.name: (card.workbench ? "Workbench" : card.delegation ? App.assistantName + " delegation update" : card.continuation ? App.assistantName + " automatic continuation" : card.message.role === "user" ? "Your message" : card.noProgress ? "No progress warning" : card.message.role === "tool" ? "Tool activity" : App.assistantName + " reply")
     Accessible.description: card.collapsed ? "Collapsed. Expand to read the full message." : ""
     HoverHandler { id:cardHover }
     clip: true
-    color: assistantReply ? Theme.transparent : delegation||workbench ? Theme.surface : message.role==="user" ? Theme.userBubble : message.role==="tool" ? Theme.input : Theme.surface
+    color: assistantReply ? Theme.transparent : palNote||workbench ? Theme.surface : message.role==="user" ? Theme.userBubble : message.role==="tool" ? Theme.input : Theme.surface
     radius: Theme.radius
-    border.color: assistantReply ? Theme.transparent : noProgress ? Theme.amber : delegation||workbench ? Theme.activeBorder : message.role==="user" ? Theme.userBubbleBorder : Theme.subtle
+    border.color: assistantReply ? Theme.transparent : noProgress ? Theme.amber : palNote||workbench ? Theme.activeBorder : message.role==="user" ? Theme.userBubbleBorder : Theme.subtle
     implicitHeight: contents.implicitHeight+(card.compact?Theme.space5:Theme.space6)
     ColumnLayout {
         id:contents;anchors.fill:parent;anchors.margins:card.compact?Theme.space3:Theme.space4;anchors.leftMargin:card.assistantReply?Theme.focusWidth:anchors.margins;spacing:card.compact?Theme.space2:Theme.space3
         RowLayout {
             spacing:Theme.space1
-            Rectangle { visible:card.delegation||card.workbench||card.message.role==="tool";Layout.preferredWidth:Theme.statusDot;Layout.preferredHeight:Theme.statusDot;radius: Theme.radiusChip;color:card.noProgress?Theme.amber:Theme.accentText }
-            Text { objectName:"messageAuthor";text:card.workbench ? "Workbench" : card.delegation ? App.assistantName+" · Delegation update" : card.message.role==="user" ? "You" : card.noProgress ? "No progress detected" : card.message.role==="tool" ? "Tool activity" : App.assistantName;elide:Text.ElideRight;textFormat:Text.PlainText;color:card.message.role==="user"&&!card.delegation?Theme.muted:Theme.accentText;font.family:Theme.font;font.pixelSize:Theme.secondary;font.weight:Font.DemiBold;Layout.fillWidth:true;Layout.minimumWidth:0 }
+            Rectangle { visible:card.palNote||card.workbench||card.message.role==="tool";Layout.preferredWidth:Theme.statusDot;Layout.preferredHeight:Theme.statusDot;radius: Theme.radiusChip;color:card.noProgress?Theme.amber:Theme.accentText }
+            Text { objectName:"messageAuthor";text:card.workbench ? "Workbench" : card.delegation ? App.assistantName+" · Delegation update" : card.continuation ? App.assistantName+" · Automatic continuation" : card.message.role==="user" ? "You" : card.noProgress ? "No progress detected" : card.message.role==="tool" ? "Tool activity" : App.assistantName;elide:Text.ElideRight;textFormat:Text.PlainText;color:card.message.role==="user"&&!card.palNote?Theme.muted:Theme.accentText;font.family:Theme.font;font.pixelSize:Theme.secondary;font.weight:Font.DemiBold;Layout.fillWidth:true;Layout.minimumWidth:0 }
             CButton{objectName:"noProgressStop";visible:card.noProgress&&card.message.sessionId===App.selectedId&&["starting","working","waiting"].indexOf(App.session.status)>=0;danger:true;text:"Stop";implicitHeight:Theme.compactHeight;help:"Stop this turn";enabled:App.connected;onClicked:App.rpc("session.stop",{id:card.message.sessionId})}
             CButton {
                 id:foldButton

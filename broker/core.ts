@@ -19,7 +19,8 @@ import { homedir } from 'node:os';
 import { Store } from './store.ts';
 import { autoApprove, bypassCategory, categoryEnabled } from './permissions.ts';
 import type { Session, Settings, Message, Approval, Adapter, ProviderEvent, Provider, ModelOption, AgentActivity, RunCompletion, DraftView, Attachment } from './types.ts';
-import { CodexAdapter, ClaudeAdapter, CliCompatibilityError, claudeRestrictedHelp, claudeTranscriptTitle, cliStartError, cliVersionCheck, providerExecutable } from './providers.ts';
+import { CodexAdapter, ClaudeAdapter, CliCompatibilityError, claudeRestrictedHelp, claudeTranscriptTitle, cliStartError, cliVersionCheck, codexThreadHasText, providerExecutable } from './providers.ts';
+import { QuotaResume, isResumeCancelled, type QuotaOutcome } from './quota.ts';
 import type { Hooks } from './providers.ts';
 import { transportMessage, messagePage, messageChunk } from './transcript.ts';
 import { mergeToolActivity } from './tool-activity.ts';
@@ -67,8 +68,8 @@ import { Recovery } from './recovery.ts';
 import { MemoryReview } from './memory-review.ts';
 import { Transcription } from './transcription.ts';
 import { checkSpeechServer, speechServerAddress } from './speech/recognizers.ts';
-import { forkCodex } from './branching.ts';
-import { Workflows } from './workflows.ts';
+import { forkCodex, forkAntigravity } from './branching.ts';
+import { Workflows, boundObservedCommand } from './workflows.ts';
 import { Projects } from './projects.ts';
 import { providerIds, isApiProvider, providerLabels, providerTraits } from './provider-catalog.ts';
 import { ProviderCredentials, serviceCredentialIds } from './credentials.ts';
@@ -86,7 +87,7 @@ import { ServiceManager, validateLocalServices } from './service-manager.ts';
 import { CodeContext } from './code-context/service.ts';
 import { BackgroundJobs } from './jobs.ts';
 import { Schedules } from './schedules.ts';
-import { AntigravityAdapter } from './antigravity.ts';
+import { AntigravityAdapter, antigravityHistory } from './antigravity.ts';
 import { IndexTTS } from './indextts.ts';
 import { IndexError, indexPrefix, validateIndexConfig } from './indextts-config.ts';
 import { TelemetryService } from './telemetry/service.ts';
@@ -259,6 +260,10 @@ export class Core extends EventEmitter {
   nativeMemoryTurns = new Map<string, { text: string; turnId?: string; controller: AbortController; epoch: AbortSignal }>();
   /** Desktop turns their provider has not yet accepted; one that ends first returns to the draft. */
   unacknowledged = new Map<string, { turnId: string; messageId: string; text: string; attachmentIds: string[]; returned?: boolean }>();
+  /** Automatic resume after a provider usage limit (broker/quota.ts). */
+  quota = new QuotaResume(this);
+  /** The request each conversation's current turn started from: what a usage-limit wait refers back to. */
+  turnOrigins = new Map<string, { turnId?: string; messageId?: string; textLength?: number; attachmentIds?: string[]; images?: string[]; startedAt: number }>();
   memoryCaptures = new Set<Promise<unknown>>();
   constructor(store = new Store(), factory?: (s: Session, h: Hooks) => Adapter, modelLoader = discoverProviderModels) {
     super(); migrateProviderReferences(store); this.store = store; this.settings = store.settings(); this.credentials = new ProviderCredentials(join(store.directory, 'credentials')); this.web.credentials = this.credentials; this.modelLoader = modelLoader === discoverProviderModels ? (provider, host) => isApiProvider(provider) ? apiModels(provider, this.apiAccess(provider)) : discoverProviderModels(provider,host) : modelLoader;
@@ -367,6 +372,8 @@ export class Core extends EventEmitter {
       }
       store.saveSession(s);
     }
+    // Usage-limit waits are recovered on their own terms; every other interrupted turn keeps the handling above.
+    this.quota.codexHistory = codexThreadHasText; this.quota.recover();
     for (const s of store.sessions()) { this.sendQueue.recover(s.id); this.temporal.recover(s.id); }
     this.pings.recover();
     this.completions=store.get<any[]>('completionInbox',[]).flatMap(row=>{const message=store.messageById(row.messageId);try{const s=store.session(row.sessionId);return[{...row,message:message||{id:'',sessionId:s.id,role:'assistant',text:'This run finished without a final message.',time:row.time}}];}catch{return[];}});
@@ -653,14 +660,19 @@ export class Core extends EventEmitter {
       try {
         if (provider === 'ollama' || isApiProvider(provider)) { await this.refreshProviderModels(provider); return; }
         const command=providerExecutable(provider);
-        const result=await exec(command, [provider==='antigravity'?'--help':'--version'], { timeout: 10000 });
-        if(provider==='antigravity'&&!['--input-format','--output-format','--conversation','--disable-slash-commands'].every(flag=>(result.stdout+result.stderr).includes(flag)))throw new CliCompatibilityError('Update the agy CLI to a version with headless streaming support');
+        const result=await exec(command, ['--version'], { timeout: 10000 });
+        if (provider === 'antigravity') {
+          const acpHelp = await exec(command, ['acp', '--help'], { timeout: 10000 }).catch(() => ({ stdout: '', stderr: '' }));
+          const acpText = acpHelp.stdout + acpHelp.stderr;
+          if (!acpText.includes('--stdio') && !acpText.includes('Agent Client Protocol')) throw new CliCompatibilityError('Update the agy CLI to a version with ACP support (agy acp)');
+        }
         // The version decides compatibility. Every supported Claude Code has restricted mode, which gates
         // remote execution; its help text is read only for a build whose version banner is unreadable.
         const known=provider==='antigravity'?undefined:cliVersionCheck(provider,result.stdout).version;
         const help=provider==='claude'&&!known?await exec(command,['--help'],{timeout:10000}).catch(()=>({stdout:''})): {stdout:''};
         if (this.closed) return;
-        this.capabilities[provider] = { ...this.capabilities[provider], available: true, version: provider==='antigravity'?'agy · headless streaming':result.stdout.trim(), managed: true, resume: true, liveAttach: false, questions: provider!=='antigravity', subagents: provider!=='antigravity', remoteRestricted:provider==='codex'||provider==='claude'&&(!!known||claudeRestrictedHelp(help.stdout)) };
+        const agyVer = provider === 'antigravity' ? (result.stdout.trim().split(/\r?\n/)[0] || '').trim() : '';
+        this.capabilities[provider] = { ...this.capabilities[provider], available: true, version: provider==='antigravity'?(agyVer?`agy ${agyVer} · ACP`:'agy · ACP'):result.stdout.trim(), managed: true, resume: true, liveAttach: false, questions: provider!=='antigravity', subagents: true, remoteRestricted:provider==='codex'||provider==='claude'&&(!!known||claudeRestrictedHelp(help.stdout)) };
         this.changed(); await this.refreshProviderModels(provider);
       } catch (error:any) {
         if (this.closed || provider === 'ollama' || isApiProvider(provider)) return;
@@ -707,8 +719,10 @@ export class Core extends EventEmitter {
     // A status change can end a delegated turn; it is judged against the session as it was.
     const before = patch.status ? this.store.session(id) : undefined;
     const interruptedAgents: AgentActivity[] = [];
+    // A turn paused at a provider usage limit has not ended: its workflow result and a delegating parent's update wait for it.
+    const pausing = patch.status === 'interrupted' && !!patch.quotaWait;
     if (patch.status && ['error','interrupted','disconnected'].includes(patch.status)) {
-      this.workflows.finish(id);
+      if (!pausing) this.workflows.finish(id);
       this.speech.stopSession(id);
       this.pendingCompletions.delete(id);
       this.speechResponses.delete(id);
@@ -727,12 +741,15 @@ export class Core extends EventEmitter {
     const s = { ...this.store.session(id), ...patch, updated: Date.now() }; this.store.saveSession(s); this.changed();
     for (const agent of interruptedAgents) this.recordAgent(id,agent);
     if (interruptedAgents.length) this.flush();
-    const delegated = before && (s.parentId || before.parentId) && busy(before) && !busy(s) ? this.pings.resolve(before, s) : undefined;
-    if (s.parentId && (patch.status || patch.activity)) {
-      const status = ({idle:'completed',starting:'starting',working:'running',waiting:'waiting',stopping:'running',error:'failed',interrupted:'interrupted',disconnected:'closed'} as const)[s.status];
+    const delegated = !pausing && before && (s.parentId || before.parentId) && busy(before) && !busy(s) ? this.pings.resolve(before, s) : undefined;
+    if (s.parentId && (patch.status || patch.activity || 'quotaWait' in patch)) {
+      const limited = !!s.quotaWait && s.quotaWait.state !== 'running' && !busy(s);
+      const status = limited ? 'waiting' : ({idle:'completed',starting:'starting',working:'running',waiting:'waiting',stopping:'running',error:'failed',interrupted:'interrupted',disconnected:'closed'} as const)[s.status];
       // A finished delegated turn shows the start of its reply on the parent's agent card.
       const result = delegated?.outcome?.status === 'completed' && delegated.outcome.reply ? boundedText(delegated.outcome.reply, 2000).text : undefined;
-      this.event(s.parentId,{type:'agent',id:s.id,data:{delegatedTurnId:s.turnId || 'initial',name:s.provider.toUpperCase(),task:s.title,status,detail:result || s.error || (s.activity ? s.activity : undefined)}});
+      // A continuation after a usage limit carries on the same logical turn, so the parent keeps one card for it.
+      const wait = s.quotaWait ?? before?.quotaWait, logical = wait && (wait.attemptTurnId === s.turnId || wait.turnId === s.turnId) ? wait.turnId : s.turnId;
+      this.event(s.parentId,{type:'agent',id:s.id,data:{delegatedTurnId:logical || 'initial',name:s.provider.toUpperCase(),task:s.title,status,detail:limited ? 'Usage limit reached; continues after the reset' : result || s.error || (s.activity ? s.activity : undefined)}});
     }
     return s;
   }
@@ -932,7 +949,9 @@ export class Core extends EventEmitter {
     if (['delta','message','tool'].includes(e.type)) {
       const session = this.store.session(id);
       if (this.terminal.has(id) || ['error','interrupted','disconnected'].includes(session.status)) return;
-      if(e.type==='tool'&&Number.isInteger(e.data?.exitCode)&&typeof e.data?.command==='string'&&!session.temporary){this.workflows.observeAction(id,'Provider-reported command',{command:e.data.command.slice(0,7000)},{exitCode:e.data.exitCode});}
+      if(e.type==='tool'&&Number.isInteger(e.data?.exitCode)&&typeof e.data?.command==='string'&&!session.temporary){
+        try { this.workflows.observeAction(id,'Provider-reported command',{command:boundObservedCommand(e.data.command)},{exitCode:e.data.exitCode}); } catch { /* Non-observable command metadata (e.g. out-of-range exit code or removed cwd) must not abort the active turn. */ }
+      }
       // A provider notice is kept with tool activity but changes neither the activity nor the spoken reply.
       const notice = e.type === 'tool' && e.data?.notice === true;
       const activity = e.type === 'tool' ? 'working' : 'speaking';
@@ -967,6 +986,8 @@ export class Core extends EventEmitter {
       if (this.terminal.has(id) || ['error','interrupted','disconnected'].includes(session.status)) return;
       // Provider thread 'idle' is advisory; only a terminal turn event ends a turn.
       if (e.text === 'working' && session.status !== 'waiting' && session.status !== 'stopping') this.updateSession(id, { status:'working' });
+    } else if (e.type === 'quota') {
+      this.quotaEnded(id, e);
     } else if (['error','complete','interrupted','cancelled','stopped'].includes(e.type)) {
       const session = this.store.session(id);
       if ((this.terminal.has(id) && e.type !== 'error') || ['error','interrupted','disconnected'].includes(session.status)) return;
@@ -1004,7 +1025,10 @@ export class Core extends EventEmitter {
       }
       this.turnReplies.delete(id);
       if (status === 'idle') this.unacknowledged.delete(id); else this.returnUnacknowledged(id, e.type === 'error' ? e.text || 'The provider reported an error.' : 'Stopped before the provider accepted it.');
-      this.updateSession(id, { status, unread:true,error: e.type === 'error' ? e.text : undefined });
+      // An automatic continuation that reached its provider and ended in any way but the usage limit ends its wait
+      // with it. One that failed before anything left the broker is ended by its dispatcher, or resumed after a shutdown.
+      const attempt = this.quota.attemptOf(session), consumed = !!attempt && (attempt.state === 'dispatched' || attempt.state === 'running');
+      this.updateSession(id, { status, unread:true,error: e.type === 'error' ? e.text : undefined, ...(consumed ? { quotaWait: undefined } : {}) });
       this.attachments.prune(id);
       // A delegated child whose parent will report the result leaves "complete" to the parent; failures still notify.
       const reported = status === 'idle' && this.pings.reportsFor(session);
@@ -1016,6 +1040,36 @@ export class Core extends EventEmitter {
       else this.sendQueue.cancel(id, 'The previous turn ended; copy this message to send it again');
       this.pings.kick(id);
     }
+  }
+  /**
+   * A turn its provider stopped at a usage limit (broker/quota.ts). With automatic resume on, the partial reply and
+   * work history stay, the conversation is paused with one pending continuation written in the same save, and the
+   * provider process is released. The task is not over, so nothing announces it as finished: no reply notice,
+   * completion, speech, memory capture or workflow result. Otherwise the turn fails with the provider's words.
+   */
+  private quotaEnded(id: string, e: ProviderEvent) {
+    const session = this.store.session(id);
+    if (this.terminal.has(id) || ['idle','error','interrupted','disconnected'].includes(session.status)) return;
+    // Stop won the race: the turn ends as stopped, not paused.
+    if (session.status === 'stopping') { this.event(id, { type: 'interrupted', text: 'interrupted' }); return; }
+    const planned = this.quota.schedule(session, e.data as QuotaOutcome, this.turnOrigins.get(id));
+    if ('error' in planned) { this.event(id, { type: 'error', text: planned.error }); return; }
+    const wait = planned.wait;
+    this.pendingCompletions.delete(id); this.terminal.add(id);
+    this.flush(); this.cancelApprovals(id);
+    const timer = this.turnTimers.get(id);
+    this.providerComputer.stop(id); this.turnTimers.delete(id); this.stopRequests.delete(id);
+    if (timer) this.spans.record('turn', performance.now() - timer.started, 'stopped', timer.provider);
+    this.speech.stopSession(id);
+    this.finishNativeMemory(session);
+    this.turnBehavior.delete(id); this.turnPostures.delete(id); this.turnRecordings.delete(id);
+    this.turnReplies.delete(id); this.speechResponses.delete(id); this.settledReplies.delete(id); this.deliveredReplies.delete(id);
+    this.unacknowledged.delete(id);
+    const paused = this.updateSession(id, { status: 'interrupted', unread: true, error: undefined, quotaWait: wait });
+    this.quota.paused(id, wait);
+    this.emit('notice', { kind: 'quota', sessionId: id, text: this.quota.noticeText(wait), provider: paused.provider, resetAt: wait.resetAt, dueAt: wait.dueAt, estimated: wait.estimated });
+    // The continuation starts a fresh provider process on the same native session; this one is not kept for the wait.
+    setImmediate(() => { if (!this.closed && this.store.findSession(id)?.quotaWait?.id === wait.id) void this.disconnect(id).catch(() => {}); });
   }
   automaticallyApprove(id: string, approval: Pick<Approval, 'kind' | 'choices'>): boolean {
     let settings: Settings;
@@ -1067,8 +1121,8 @@ export class Core extends EventEmitter {
   /** `automatic` marks a message PAL sends for itself (a routine, a delegated task): it is never the person's. */
   async send(p: any, automatic?: { schedule?: string }) {
     if(this.recovery.pending)throw new Error('Recovery restart is pending');
-    // Only PAL's own delivery starts a delegation turn, and only PAL says when a message was received.
-    const { delegation: _delegation, timing: _timing, clientContext: _context, ...message } = p; p = message;
+    // Only PAL's own delivery starts a delegation turn or a continuation, and only PAL says when a message was received.
+    const { delegation: _delegation, continuation: _continuation, timing: _timing, clientContext: _context, ...message } = p; p = message;
     if (typeof p.text === 'string' && p.text.trim() === '/tts-test' && !p.images?.length) {
       this.draft(p.id, '', p.expectedDraftRevision);
       return this.speech.speak(this.settings.ttsProvider==='indextts'?this.indextts.previewText(this.settings.indextts.profileId):voiceTestLine(this.settings.assistantName), true);
@@ -1077,7 +1131,7 @@ export class Core extends EventEmitter {
     const receiving = this.store.session(p.id);
     p = { ...p, timing: this.temporal.accept(receiving, automatic ? 'broker' : 'human-desktop', { schedule: automatic?.schedule }) };
     if (!p.queuedMessageId && this.sendQueue.shouldQueue(receiving)) return this.sendQueue.add(p);
-    if(this.sending.has(p.id) || this.stopping.has(p.id))throw new Error('This session is busy. Stop it or wait for completion.');
+    if(this.sending.has(p.id) || this.stopping.has(p.id))throw new Error(['claimed','dispatched'].includes(receiving.quotaWait?.state || '') ? 'PAL is continuing this task now that the usage limit has reset. Stop it, or wait for it to finish.' : 'This session is busy. Stop it or wait for completion.');
     this.sending.add(p.id);
     try { return await this.sendTurn(p); } finally { this.sending.delete(p.id); this.sendQueue.kick(p.id); this.pings.kick(p.id); }
   }
@@ -1094,7 +1148,10 @@ export class Core extends EventEmitter {
     // A delegation update is PAL's own turn (broker/delegation-pings.ts): its card shows a summary, and it
     // never touches the draft or the recovery record, which belong to the user's messages.
     const delegation: { pingIds: string[]; summary: string } | undefined = p.delegation;
-    const timing: Acceptance = p.timing || this.temporal.accept(s, delegation ? 'broker' : 'human-desktop');
+    // A continuation after a provider usage limit is PAL's own turn too (broker/quota.ts): it continues the person's
+    // task, so it never touches the draft, the recovery record, memory or the workflow lock, and its row is PAL's.
+    const continuation: { waitId: string; attemptId: string; delivery: string; summary: string } | undefined = p.continuation;
+    const timing: Acceptance = p.timing || this.temporal.accept(s, delegation || continuation ? 'broker' : 'human-desktop');
     const powerAtStart=this.power.effective(s);
     // The owner's monthly limit stops another paid request before anything is sent (usage.ts); it is not a provider cap.
     if(!delegation)this.usage.assertWithinBudget(s.provider);
@@ -1111,7 +1168,7 @@ export class Core extends EventEmitter {
     if (limited && s.provider !== 'ollama' && !isApiProvider(s.provider) && !s.remote!.caps.includes('providers.execute')) throw remoteError('SCOPE_DENIED', 'Native provider execution is not granted.');
     // A desktop turn in a limited phone's conversation runs in that phone's restricted launch (sticky provenance).
     // In an owner phone's conversation control simply returns to the desktop: same policy, same adapter.
-    if (s.remote && !p.turnId) {
+    if (s.remote && !p.turnId && !continuation) {
       if (limited) { await this.disconnect(s.id); s = this.store.session(s.id); }
       else s = this.updateSession(s.id, { remote:undefined, effectivePolicy:undefined, remoteOrigin:{ deviceId:s.remote.deviceId, role:'owner', at:Date.now() } });
     }
@@ -1133,7 +1190,7 @@ export class Core extends EventEmitter {
     if(p.references===undefined){const pinned=this.workflows.pinnedReferences(s.id);if(pinned)p={...p,references:pinned};}
     let referenced=p.references===undefined||(Array.isArray(p.references)&&!p.references.length)?null:await this.workbench.references.resolve(s,p.references,userText,signal);
     authorizeDispatch();
-    const research = await planningContext(this, s, userText, signal);
+    const research = continuation ? undefined : await planningContext(this, s, userText, signal);
     if (research) {
       if (s.provider === 'ollama' || isApiProvider(s.provider)) {
         referenced = {text: [referenced?.text, research.text].filter(Boolean).join('\n\n'),
@@ -1171,28 +1228,34 @@ export class Core extends EventEmitter {
     // A very fast provider can emit and flush its first reply before its start
     // acknowledgement returns. Reserve an earlier timestamp for the deferred
     // remote user row so transcript ordering still reflects the turn.
-    this.workflows.beforeSend(s.id,userText,[...attached.assets,...images],{webSearch:p.webSearch,references:p.references});
+    if (!continuation) this.workflows.beforeSend(s.id,userText,[...attached.assets,...images],{webSearch:p.webSearch,references:p.references});
     // A turn-only posture applies to this turn's requests and ends with it.
     if (p.posture !== undefined) this.turnPostures.set(s.id, p.posture); else this.turnPostures.delete(s.id);
     if (referenced?.recordings?.length) this.turnRecordings.set(s.id, referenced.recordings); else this.turnRecordings.delete(s.id);
     this.turnBehavior.set(s.id, this.resolvedBehavior(s.id));
     const userTime=Date.now()-1;
-    if (!delegation) this.pings.userTurn(s.id);
+    if (!delegation && !continuation) this.pings.userTurn(s.id);
     this.terminal.delete(s.id); this.pendingCompletions.delete(s.id); this.speechResponses.delete(s.id); this.turnReplies.delete(s.id);
     this.settledReplies.delete(s.id); this.deliveredReplies.delete(s.id);
     const remoteAcceptance=!!onAccepted;
     // A turn that recalls memory says so until its context is ready, then it is thinking.
-    s = this.updateSession(s.id, { status: 'starting', activity: !delegation && effective.memory.enabled && this.memory.active() ? 'recalling' : 'thinking', error: undefined, agents:(this.store.session(s.id).agents || []).filter(a => a.delegatedTurnId && this.agentActive(a)), turnId:p.turnId || randomUUID() });
+    // Any other turn that starts here replaces a pending automatic continuation: the conversation moved on.
+    const superseded = !continuation && !!this.store.session(s.id).quotaWait;
+    s = this.updateSession(s.id, { status: 'starting', activity: !delegation && !continuation && effective.memory.enabled && this.memory.active() ? 'recalling' : 'thinking', error: undefined, agents:(this.store.session(s.id).agents || []).filter(a => a.delegatedTurnId && this.agentActive(a)), turnId:p.turnId || randomUUID(), ...(superseded ? { quotaWait: undefined } : {}) });
+    if (superseded) this.quota.forget(s.id);
     if (this.spans.enabled) this.turnTimers.set(s.id, { started: performance.now(), provider: s.provider, first: false });
     const submittedDraftRevision=s.draftRevision;
-    if(!remoteAcceptance && !delegation)this.store.set('submission:'+s.id,{text:userText,attachmentIds:attached.assets.map(a=>a.id),turnId:s.turnId,time:Date.now(),state:'dispatching'});
+    if(!remoteAcceptance && !delegation && !continuation)this.store.set('submission:'+s.id,{text:userText,attachmentIds:attached.assets.map(a=>a.id),turnId:s.turnId,time:Date.now(),state:'dispatching'});
     const userMessageId=randomUUID(), received=this.temporal.messageTiming(timing);
+    // What a usage-limit wait refers back to: the person's message (PAL's record of the request) and its attachments.
+    if (!continuation) this.turnOrigins.set(s.id, { turnId: s.turnId, messageId: p.queuedMessageId || userMessageId, textLength: p.text.length, attachmentIds: attached.assets.map(a => a.id), images: images.slice(attached.images.length), startedAt: Date.now() });
     // Predecessors are read before this message joins the transcript; a queued one is already there.
     this.temporal.begin(s.id, s.turnId!, timing, p.queuedMessageId || userMessageId);
+    // A continuation's only row is PAL's card, written when its message leaves the broker (QuotaResume.dispatched).
     if(delegation)this.putMessage({ id: userMessageId, sessionId: s.id, role: 'user', kind: 'delegation', text: delegation.summary, time: Date.now(), ...(received ? { timing: received } : {}) });
-    else if(!remoteAcceptance && !p.queuedMessageId)this.putMessage({ id: userMessageId, sessionId: s.id, role: 'user', text: p.text + referenceNote + (attached.assets.length ? '\n\nAttached files: ' + attached.assets.map(a=>a.name).join(', ') : '') + (images.length ? '\n\nAttached: ' + images.join(', ') : ''), time: Date.now(), ...(received ? { timing: received } : {}) });
+    else if(!remoteAcceptance && !p.queuedMessageId && !continuation)this.putMessage({ id: userMessageId, sessionId: s.id, role: 'user', text: p.text + referenceNote + (attached.assets.length ? '\n\nAttached files: ' + attached.assets.map(a=>a.name).join(', ') : '') + (images.length ? '\n\nAttached: ' + images.join(', ') : ''), time: Date.now(), ...(received ? { timing: received } : {}) });
     // HTTP providers and AntiGravity accept a turn from their stream, after send() returns.
-    const tracked=!remoteAcceptance&&!p.queuedMessageId&&!delegation&&(s.provider==='ollama'||s.provider==='antigravity'||isApiProvider(s.provider));
+    const tracked=!remoteAcceptance&&!p.queuedMessageId&&!delegation&&!continuation&&(s.provider==='ollama'||s.provider==='antigravity'||isApiProvider(s.provider));
     if(tracked)this.unacknowledged.set(s.id,{turnId:s.turnId!,messageId:userMessageId,text:userText,attachmentIds:attached.assets.map(a=>a.id)});
     const acknowledged=()=>{const turn=this.unacknowledged.get(s.id);if(!turn||turn.turnId!==s.turnId||turn.returned)return;this.unacknowledged.delete(s.id);this.store.set('submission:'+s.id,{turnId:s.turnId,time:Date.now(),state:'accepted'});this.attachments.prune(s.id);};
     let accepted=!remoteAcceptance;
@@ -1203,8 +1266,8 @@ export class Core extends EventEmitter {
       this.putMessage({id:userMessageId,sessionId:s.id,role:'user',text:p.text+referenceNote+(attached.assets.length?'\n\nAttached files: '+attached.assets.map(a=>a.name).join(', '):'')+(images.length?'\n\nAttached: '+images.join(', '):''),time:userTime,...(received?{timing:received}:{})});}:undefined;
     try {
       let memorySignal: AbortSignal | undefined, memoryText = '', documents: { text: string; detail?: Record<string, any>; authorization?: CollectionAuthorization } = { text: '' };
-      if (s.provider !== 'ollama' && !isApiProvider(s.provider) && !(effective.memory.enabled && this.memory.active())) this.memory.recordOutcome(s.id, { outcome: 'disabled', reason: this.memoryOffReason(s.id), route: 'cloud' });
-      if (s.provider !== 'ollama' && !isApiProvider(s.provider) && effective.memory.enabled && this.memory.active()) {
+      if (s.provider !== 'ollama' && !isApiProvider(s.provider) && (continuation || !(effective.memory.enabled && this.memory.active()))) this.memory.recordOutcome(s.id, { outcome: 'disabled', reason: continuation ? 'continuation_turn' : this.memoryOffReason(s.id), route: 'cloud' });
+      if (!continuation && s.provider !== 'ollama' && !isApiProvider(s.provider) && effective.memory.enabled && this.memory.active()) {
         const controller = new AbortController();
         const epoch = this.memory.controller.signal;
         this.nativeMemoryTurns.set(s.id, { text:userText, turnId:s.turnId, controller, epoch });
@@ -1218,8 +1281,8 @@ export class Core extends EventEmitter {
         } else memorySignal = controller.signal;
       }
       // M06: a CLI is a cloud consumer: only collections that allow cloud models contribute excerpts.
-      if (s.provider !== 'ollama' && !isApiProvider(s.provider) && !s.temporary && this.collections.bound(s).length) {
-        documents = await this.collections.context(s, userText, 3000, 'cloud', AbortSignal.any([signal, AbortSignal.timeout(15000)])).catch(() => ({ text: '' }));
+      if (!continuation && s.provider !== 'ollama' && !isApiProvider(s.provider) && !s.temporary && this.collections.bound(s).length) {
+        documents = await this.collections.context(s, userText, 3000, 'cloud', AbortSignal.any([signal, AbortSignal.timeout(15000)]), undefined, { skipWeakOnly: true }).catch(() => ({ text: '' }));
         if (documents.text) providerText = documents.text + '\n\n' + providerText;
       }
       authorizeDispatch();
@@ -1230,7 +1293,7 @@ export class Core extends EventEmitter {
         this.recordPlan(s.id, { schema: 1, turnId: s.turnId || '', time: Date.now(), provider: s.provider, model: s.model, boundary: 'cli-owned', estimator: 'utf8-bytes/2', contextSize: null, rounds: 1,
           layers: [
             { id: 'personality', label: 'Personality block', trust: 'user', tokens: estimateTokens(personalityInstructions(this.settings.personality, this.settings.assistantName)), included: true,
-              detail: { channel: s.provider === 'codex' ? 'developer instructions' : s.provider === 'claude' ? 'appended system prompt' : 'prepended to the message' } },
+              detail: { channel: s.provider === 'codex' ? 'developer instructions' : 'appended system prompt' } },
             this.temporal.cliLayer(s.id, false),
             { id: 'memory', label: 'Recalled memory', trust: 'untrusted', tokens: estimateTokens(memoryText), included: !!memoryText, ...(memoryText ? {} : { reason: outcome?.turnId === s.turnId ? outcome.outcome : 'none_supplied' }) },
             ...(documents.detail ? [{ id: 'documents' as const, label: 'Document collections', trust: 'untrusted' as const, tokens: estimateTokens(documents.text), included: !!documents.text, ...(documents.text ? {} : { reason: documents.detail.collections?.length ? 'no_match' : 'none_supplied' }), detail: documents.detail }] : []),
@@ -1242,11 +1305,12 @@ export class Core extends EventEmitter {
       if(s.remote&&s.provider!=='ollama'&&this.settingsFor(s.id).paused)throw remoteError('POLICY_PAUSED','Native provider execution is paused.');
       authorizeDispatch();
       research?.check();
-      await this.adapters.get(s.id)!.send(providerText, images, { originalFiles:p.originalFiles, webSearch: p.webSearch, ...(p.webConstraints !== undefined ? { webConstraints: validConstraints(p.webConstraints) } : {}), messageId: !remoteAcceptance && !p.queuedMessageId ? userMessageId : undefined, ...(referenced?.text ? { references: { text: referenced.text, images: referenced.images, ...(referenced.restricted ? { restricted: referenced.restricted } : {}) } } : {}), beforeAccept:()=>{memorySignal?.throwIfAborted();authorizeDispatch();research?.check();if(p.originalFiles?.length)this.providerFiles.resolve(s.id,p.originalFiles);if(documents.text&&!this.collections.authorizeContext(this.store.session(s.id),documents.authorization,'cloud'))throw new Error('Collection access changed before dispatch');}, onDispatched:()=>{this.temporal.dispatched(s.id,s.turnId);if(remoteAcceptance)onDispatched?.();}, onAccepted:acceptedByProvider, onRejected:remoteAcceptance?onRejected:undefined, acknowledged:()=>{this.temporal.accepted(s.id,s.turnId);if(tracked)acknowledged();} });
+      await this.adapters.get(s.id)!.send(providerText, images, { originalFiles:p.originalFiles, webSearch: p.webSearch, ...(p.webConstraints !== undefined ? { webConstraints: validConstraints(p.webConstraints) } : {}), messageId: !remoteAcceptance && !p.queuedMessageId && !continuation ? userMessageId : undefined, ...(referenced?.text ? { references: { text: referenced.text, images: referenced.images, ...(referenced.restricted ? { restricted: referenced.restricted } : {}) } } : {}), beforeAccept:()=>{memorySignal?.throwIfAborted();authorizeDispatch();research?.check();if(p.originalFiles?.length)this.providerFiles.resolve(s.id,p.originalFiles);if(documents.text&&!this.collections.authorizeContext(this.store.session(s.id),documents.authorization,'cloud'))throw new Error('Collection access changed before dispatch');}, onDispatched:()=>{this.temporal.dispatched(s.id,s.turnId);if(remoteAcceptance)onDispatched?.();if(continuation)this.quota.dispatched(s.id,continuation,userMessageId,received);}, onAccepted:acceptedByProvider, onRejected:remoteAcceptance?onRejected:undefined, acknowledged:()=>{this.temporal.accepted(s.id,s.turnId);if(tracked)acknowledged();} });
       // A CLI took the turn, and with it the time it was given.
       if(s.provider!=='ollama'&&!isApiProvider(s.provider)){this.temporal.accepted(s.id,s.turnId);this.recordTimeLayer(s.id);}
       if(!accepted)throw new Error('Provider did not confirm that it accepted the turn.');
-      if(!remoteAcceptance && !delegation){
+      if(continuation)this.quota.accepted(s.id,continuation.attemptId);
+      if(!remoteAcceptance && !delegation && !continuation){
         const turn=this.unacknowledged.get(s.id),returned=!!turn&&turn.turnId===s.turnId&&turn.returned===true;
         if(returned)this.unacknowledged.delete(s.id);
         // A tracked turn stays recoverable until its provider accepts it.
@@ -1257,8 +1321,9 @@ export class Core extends EventEmitter {
       if (this.store.session(s.id).status === 'starting') this.updateSession(s.id, { status: 'working' });
       return true;
     } catch (e: any) {
-      if(!remoteAcceptance && !delegation)this.store.set('submission:'+s.id,{text:userText,attachmentIds:attached.assets.map(a=>a.id),turnId:s.turnId,time:Date.now(),state:'uncertain'});
-      this.event(s.id, { type: 'error', text: e.message });
+      if(!remoteAcceptance && !delegation && !continuation)this.store.set('submission:'+s.id,{text:userText,attachmentIds:attached.assets.map(a=>a.id),turnId:s.turnId,time:Date.now(),state:'uncertain'});
+      // A continuation overtaken by Stop, a cancel or the setting ends as stopped, not as a provider failure.
+      this.event(s.id, { type: isResumeCancelled(e) || continuation && signal.aborted ? 'interrupted' : 'error', text: e.message });
       this.turnPostures.delete(s.id); this.turnBehavior.delete(s.id);
       for (const [token, owner] of this.tokens) if (owner === s.id) this.tokens.delete(token);
       const adapter = this.adapters.get(s.id); this.adapters.delete(s.id); await adapter?.close();
@@ -1274,7 +1339,6 @@ export class Core extends EventEmitter {
   }
   /** Why a conversation cannot take image attachments, when its provider or model says so. */
   imageRefusal(s: Session) {
-    if (s.provider === 'antigravity') return 'AntiGravity accepts text attachments only. Use an API provider or an Ollama model with Images for pictures.';
     if (s.provider !== 'ollama' || !s.ollama || ollamaHost(this.settings.ollama.host) !== s.ollama.host) return '';
     const model = (this.capabilities.ollama?.models as ModelOption[] | undefined)?.find(m => m.id === s.model);
     return model?.capabilities?.length && !model.capabilities.includes('vision') ? `${s.model} does not accept images. Choose a model with Images, or attach text.` : '';
@@ -1296,6 +1360,13 @@ export class Core extends EventEmitter {
       temporalGuidance: () => this.temporal.enabled() ? temporalGuidance : '',
       temporal: channel => live() ? this.temporal.cliBlock(s.id, channel)?.text || '' : '',
       clock: () => this.temporal.service.read().wall,
+      allowClockTool: (toolName, args) => {
+        if (!live() || this.terminal.has(s.id)) return false;
+        if (toolName !== 'mcp_pal_time_now' && toolName !== 'mcp_pal_time_elapsed') return false;
+        const clock = toolName === 'mcp_pal_time_now' ? 'time.now' : 'time.elapsed';
+        if (!this.temporal.offered(s.id, clock)) return false;
+        try { validTimeArguments(clock, args); return true; } catch { return false; }
+      },
       memoryGuidance: () => { try { return this.memoryToolsFor(s.id).length > 0; } catch { return false; } },
       bypassCliPermissions: () => this.settingsFor(s.id).bypassCliPermissions,
       automaticApprovalValid: kind => {try{return live()&&!this.terminal.has(s.id)&&this.automaticallyApprove(s.id,{kind,choices:['allow']});}catch{return false;}},
@@ -1321,6 +1392,8 @@ export class Core extends EventEmitter {
     if (message) this.putMessage({ ...message, kind: 'queue-cancelled', text: `Not sent — ${reason.trim()} ${restored ? 'The message is back in your draft.' : 'Recover it from the conversation menu.'}\n\n${message.text}` });
   }
   async stop(id: string): Promise<boolean> {
+    // Stop wins over a pending automatic continuation, before anything else can send it.
+    this.quota.cancel(id, 'stopped');
     this.providerComputer.stop(id);
     if (this.spans.enabled && this.turnTimers.has(id) && !this.stopRequests.has(id)) this.stopRequests.set(id, performance.now());
     this.sendQueue.cancel(id, 'Stopped before sending; copy this message to send it again');
@@ -1334,6 +1407,7 @@ export class Core extends EventEmitter {
   async stopAndClose(id:string) {
     this.sendQueue.cancel(id, 'Authorization ended before sending');
     this.pings.endAuthorization(id);
+    this.quota.cancel(id, 'power');
     const wasActive=busy(this.store.session(id));
     const adapter=this.adapters.get(id);
     this.cancelApprovals(id);this.abortActions(id,new Error('Power access ended'));
@@ -1381,6 +1455,7 @@ export class Core extends EventEmitter {
     void capture.finally(() => this.memoryCaptures.delete(capture));
   }
   async stopTurn(id: string) {
+    this.quota.cancel(id, 'stopped');
     this.preparations.get(id)?.abort(new Error('Stopped by the user'));
     const s = this.store.session(id); if (!['starting','working','waiting','stopping'].includes(s.status)) { if(this.preparations.has(id)) await this.disconnect(id); return true; }
     this.cancelApprovals(id); this.updateSession(id, { status: 'stopping' });
@@ -1530,7 +1605,7 @@ export class Core extends EventEmitter {
     }
     const previousAudio = this.settings.audio;
     const endpointChanged = JSON.stringify(next.compatible) !== JSON.stringify(this.settings.compatible);
-    for (const key of ['speechEnabled','speechBrief','topmost','roaming','quiet','reducedMotion','expressiveCues','showMemoryCitations','hidden','paused','onboarding','bypassCliPermissions','bypassComputerPermissions','responsiveness','delegationUpdates'] as const) if (key in patch) {
+    for (const key of ['speechEnabled','speechBrief','topmost','roaming','quiet','reducedMotion','expressiveCues','showMemoryCitations','hidden','paused','onboarding','bypassCliPermissions','bypassComputerPermissions','responsiveness','delegationUpdates','autoResume'] as const) if (key in patch) {
       if (typeof patch[key] !== 'boolean') throw new Error(`Invalid ${key}`); next[key] = patch[key];
     }
     for (const [key,min,max,label] of [['speechRate',.5,2,'Speech rate'],['speechPitch',-6,6,'Speech pitch'],['speechVolume',0,1,'Speech volume']] as const) {
@@ -1627,6 +1702,8 @@ export class Core extends EventEmitter {
       const changed=this.chatConnections.list().find(row=>row.migrated && row.kind===kind);
       if(changed)await this.memory.service.bindingChanged('connection:'+changed.id);
     }
+    // Off cancels every pending automatic continuation at once; on applies to the next interruption.
+    if (previous.autoResume !== false && next.autoResume === false) this.quota.cancelAll('setting');
     if (JSON.stringify(next.webSearch) !== JSON.stringify(previous.webSearch) || next.paused !== previous.paused) { this.webController.abort(new Error('Web search settings changed')); this.webController = new AbortController(); }
     if (JSON.stringify(next.memory) !== JSON.stringify(previous.memory) || hostChanged || next.paused !== previous.paused) await this.memory.invalidate();
     this.noteRoutes.clear();
@@ -1719,7 +1796,9 @@ export class Core extends EventEmitter {
         result = { id: randomUUID(), label: args.label || 'Timer', due: Date.now()+args.minutes*60000,...(scope?{remoteProjectId:scope.projectId}:{}) }; this.store.timer(result);
       } else result = await desktopAction(name,args,sessionId ? this.settingsFor(sessionId) : this.settings,signal,authorized);
       signal?.throwIfAborted();
-      if(sessionId&&!this.store.temporary(sessionId)&&!result?.cancelled&&(typeof result?.exitCode==='number'||typeof result?.path==='string'))this.workflows.observeAction(sessionId,name,args,{...(typeof result.exitCode==='number'?{exitCode:result.exitCode}:{}),...(typeof result.path==='string'?{outputPaths:[result.path]}:{})});
+      if(sessionId&&!this.store.temporary(sessionId)&&!result?.cancelled&&(typeof result?.exitCode==='number'||typeof result?.path==='string')){
+        try { this.workflows.observeAction(sessionId,name,args,{...(typeof result.exitCode==='number'?{exitCode:result.exitCode}:{}),...(typeof result.path==='string'?{outputPaths:[result.path]}:{})}); } catch { /* An already-completed desktop action keeps its result even if workflow observation rejects its metadata. */ }
+      }
       await recordMemory(result?.cancelled?'cancelled':'succeeded',typeof result?.exitCode==='number'?result.exitCode:undefined);
       if (def.readOnly) return result;
       if(result?.cancelled)return result;
@@ -2105,7 +2184,10 @@ export class Core extends EventEmitter {
       await this.disconnect(s.id);check();
       if(api&&(modelId!==s.model||target))this.store.set('api:'+s.id,portableApiHistory(this.store.get<OllamaMessage[]>('api:'+s.id,[])));
       if(target)clearRouteCache();
-      return this.updateSession(s.id,{model:modelId,effort,...(local?{ollama:{...s.ollama!,...(target?{host:target.ollama!.host}:{}),tools}}:api?{api:{tools,...(providerOptions?{options:providerOptions}:{})}}:{}),...(target?{connectionId:target.id,connectionRevision:target.revision}:{}),error:undefined});
+      // A continuation after a usage limit keeps the original model and account: a change ends a pending one now.
+      const configured=this.updateSession(s.id,{model:modelId,effort,...(local?{ollama:{...s.ollama!,...(target?{host:target.ollama!.host}:{}),tools}}:api?{api:{tools,...(providerOptions?{options:providerOptions}:{})}}:{}),...(target?{connectionId:target.id,connectionRevision:target.revision}:{}),error:undefined});
+      this.quota.recheck(s.id);
+      return this.store.findSession(s.id)??configured;
     } finally { this.sending.delete(p.id); this.pings.kick(p.id); }
   }
   /**
@@ -2132,8 +2214,8 @@ export class Core extends EventEmitter {
     this.attachments.removeSession(s.id);
     this.workbench.removeSession(s.id);
     this.xaiCollections.forgetSession(s.id);this.accounts.forgetSession(s.id);this.speechCache.forgetSession(s.id);
-    this.store.deleteSession(s.id);
-    for (const map of [this.settledReplies, this.deliveredReplies, this.turnReplies, this.speechResponses, this.pendingCompletions, this.unacknowledged, this.generations]) map.delete(s.id);
+    this.store.deleteSession(s.id); this.quota.forget(s.id);
+    for (const map of [this.settledReplies, this.deliveredReplies, this.turnReplies, this.speechResponses, this.pendingCompletions, this.unacknowledged, this.generations, this.turnOrigins]) map.delete(s.id);
     this.pings.forget(s.id); this.pings.forgetChild(s); this.temporal.forget(s.id);
     this.terminal.delete(s.id); this.memory.packets.delete(s.id); this.webTraces.delete(s.id); this.collections.forgetSession(s.id);
     this.completions = this.completions.filter(c => c.sessionId !== s.id); this.persistCompletions(); this.clearCompanion(s.id);
@@ -2171,7 +2253,7 @@ export class Core extends EventEmitter {
   checkingTimers = false;
   async checkTimers() {
     if (this.checkingTimers||this.recovery.pending) return;
-    if (!this.closed) { this.providerJobs.tick();this.workbench.timedMedia.tick();this.research.tick(); void this.workbench.track(this.workbench.analyses.tick()).catch(() => {}); void this.schedules.tick().catch(() => {}); }
+    if (!this.closed) { this.providerJobs.tick();this.workbench.timedMedia.tick();this.research.tick(); void this.workbench.track(this.workbench.analyses.tick()).catch(() => {}); void this.schedules.tick().catch(() => {}); this.quota.tick(); }
     this.checkingTimers = true;
     try {
       for (const t of this.store.timers()) if (!t.paused && t.due <= Date.now()) {
@@ -2196,6 +2278,7 @@ export class Core extends EventEmitter {
         signal?.throwIfAborted();return (r.data || []).map((t: any) => ({ nativeId: t.id, title: t.name || t.preview || t.id, cwd: t.cwd, provider, mode: 'historical' }));
       } finally { signal?.removeEventListener('abort',abort);await process.close(); }
     }
+    if (provider === 'antigravity') return antigravityHistory(signal);
     if (provider !== 'claude') throw new Error('Unknown provider');
     const root = join(homedir(), '.claude/projects'), candidates: {path:string;time:number}[] = [];
     for (const directory of await readdir(root).catch(() => [])) {
@@ -2217,7 +2300,7 @@ export class Core extends EventEmitter {
     return entries;
   }
   async rpc(method: string, p: any = {}) : Promise<any> {
-    const readOnly=['state.field','session.hydrate','state','settings.inspect','projects.list','session.messages','session.messageText','session.recovery','session.context','navigation.search','sessions.list','session.search','bookmarks.list','capsules.get','recipes.list','recipes.versions','results.list','memoryReview.list','memoryReview.recalled','recovery.status','diagnostics.preview','utility.list','utility.calculate','utility.convert','ui.panel','ui.attention','session.stop','approval.answer','power.end','personality.preview','presets.list','behavior.postures','behavior.resolve','behavior.preview','session.export','models.local','memory.embeddingImpact','collections.list','notes.status','notes.search','notes.read','packages.export','packages.preview','extensions.status','extensions.writes','extensions.importPreview','setups.list','setups.preview','setups.export','specialists.list','tables.preview','time.now','time.elapsed','time.conversation','time.zones','audio.devices','diagnostics.spans','diagnostics.uiLag','schedules.list','services.list','services.log','tts.cache','workspace.history','code.status','code.find','code.around','code.linkable'].includes(method)||Workbench.readOnly.includes(method);
+    const readOnly=['state.field','session.hydrate','state','settings.inspect','projects.list','session.messages','session.messageText','session.recovery','session.context','navigation.search','sessions.list','session.search','bookmarks.list','capsules.get','recipes.list','recipes.versions','results.list','memoryReview.list','memoryReview.recalled','recovery.status','diagnostics.preview','utility.list','utility.calculate','utility.convert','ui.panel','ui.attention','session.stop','session.cancelResume','approval.answer','power.end','personality.preview','presets.list','behavior.postures','behavior.resolve','behavior.preview','session.export','models.local','memory.embeddingImpact','collections.list','notes.status','notes.search','notes.read','packages.export','packages.preview','extensions.status','extensions.writes','extensions.importPreview','setups.list','setups.preview','setups.export','specialists.list','tables.preview','time.now','time.elapsed','time.conversation','time.zones','audio.devices','diagnostics.spans','diagnostics.uiLag','schedules.list','services.list','services.log','tts.cache','workspace.history','code.status','code.find','code.around','code.linkable'].includes(method)||Workbench.readOnly.includes(method);
     if(readOnly||method==='recovery.activate'||method==='recovery.cancel')return this.rpcInner(method,p);
     return this.withMutation(()=>this.rpcInner(method,p));
   }
@@ -2310,10 +2393,17 @@ export class Core extends EventEmitter {
       case 'session.configure': return this.configureSession(p);
       case 'session.send': if(this.recovery.pending)throw new Error('Recovery restart is pending');return this.send(p);
       case 'session.stop': return this.stop(p.id);
+      // Cancel auto-resume: the pending continuation goes, and one already handed over is stopped.
+      case 'session.cancelResume': {
+        const s = this.store.session(p.id), running = !!this.quota.attemptOf(s) && busy(s);
+        const cancelled = this.quota.cancel(s.id, 'user');
+        if (running) await this.stop(s.id);
+        return cancelled;
+      }
       case 'session.disconnect': return this.disconnect(p.id);
-      case 'session.discardTemporary': {const s=this.store.session(p.id);if(!s.temporary)throw new Error('This is a saved conversation');await this.stopAndClose(s.id);this.webTraces.delete(s.id);this.completions=this.completions.filter(c=>c.sessionId!==s.id);this.clearCompanion(s.id);this.settledReplies.delete(s.id);this.deliveredReplies.delete(s.id);this.temporal.forget(s.id);this.store.discardTemporary(s.id);this.changed();return true;}
+      case 'session.discardTemporary': {const s=this.store.session(p.id);if(!s.temporary)throw new Error('This is a saved conversation');await this.stopAndClose(s.id);this.webTraces.delete(s.id);this.completions=this.completions.filter(c=>c.sessionId!==s.id);this.clearCompanion(s.id);this.settledReplies.delete(s.id);this.deliveredReplies.delete(s.id);this.temporal.forget(s.id);this.store.discardTemporary(s.id);this.quota.forget(s.id);this.turnOrigins.delete(s.id);this.changed();return true;}
       case 'session.delete': return this.deleteSession(p);
-      case 'session.detachRemote': { await this.disconnect(p.id); return this.updateSession(p.id,{remote:undefined,effectivePolicy:undefined}); }
+      case 'session.detachRemote': { await this.disconnect(p.id); const detached=this.updateSession(p.id,{remote:undefined,effectivePolicy:undefined}); this.quota.recheck(p.id); return this.store.findSession(p.id) ?? detached; }
       // Byte-bounded pages, newest first by cursor; clients load older pages on request.
       case 'session.hydrate': { const {id,revision,draftRevision,draft,draftAttachments,view}=this.store.session(p.id); return {version:1,session:{id,revision,draftRevision,draft,draftAttachments,view}}; }
       case 'session.messages': this.flush(); return messagePage(this.store, p.id, p.before, p.maxBytes);
@@ -2345,7 +2435,7 @@ export class Core extends EventEmitter {
           time:{enabled:this.temporal.enabled(),timing:this.temporal.timingEnabled(),override:s.timeZone||null,...this.temporal.preview(s.id)},
           nativeContext:s.provider==='ollama'||isApiProvider(s.provider)?'Conversation context is managed by PAL.':'The native CLI may additionally read its session history, project instructions and files. PAL cannot measure all of that context.'};
       }
-      case 'session.nativeFork': {const source=this.store.session(p.id);const nativeId=await forkCodex(source);return this.create({provider:'codex',nativeId,handoffConfirmed:true,cwd:source.cwd,model:source.model,title:'Fork · '+source.title,trusted:true});}
+      case 'session.nativeFork': {const source=this.store.session(p.id);const nativeId=source.provider==='antigravity'?await forkAntigravity(source):await forkCodex(source);return this.create({provider:source.provider,nativeId,handoffConfirmed:true,cwd:source.cwd,model:source.model,...(source.effort?{effort:source.effort}:{}),title:'Fork · '+source.title,trusted:true});}
       case 'session.branch': {
         const source=this.store.session(p.id);
         if(typeof p.text!=='string'||!p.text.trim()||p.text.length>100000)throw new Error('Review the selected context first');
@@ -2354,7 +2444,7 @@ export class Core extends EventEmitter {
       }
       case 'session.rename': return this.updateSession(p.id, { title: sessionTitle(p.title) });
       case 'session.link': {
-        if (!['codex','claude'].includes(p.provider)) throw new Error('Terminal linking is available for Codex and Claude');
+        if (!['codex','claude','antigravity'].includes(p.provider)) throw new Error('Terminal linking is available for Codex, Claude and AntiGravity');
         const s=await this.create({...p,trusted:true,nativeId:null});
         this.store.set('link:'+s.id,{pid:p.pid,address:p.address || ''});
         return this.updateSession(s.id,{mode:'linked',title:p.title || `${p.provider} · terminal`,status:'idle'});
@@ -2764,6 +2854,8 @@ export class Core extends EventEmitter {
   /** Closes once; a second caller (a server error followed by shutdown, a test hook) awaits the same close. */
   close(): Promise<void> { return this.closing ??= this.closeOnce(); }
   private async closeOnce() {
+    // A pending continuation is kept for the next start; none is taken from here on.
+    this.quota.close();
     for (const controller of this.preparations.values()) controller.abort(new Error('Broker shutting down'));
     this.closed = true; this.acceptingMutations = false;
     if (this.stateTimer) { clearTimeout(this.stateTimer); this.stateTimer=undefined; }

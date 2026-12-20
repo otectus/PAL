@@ -85,6 +85,40 @@ export class ExtractionPolicyError extends Error {
   constructor(code: ExtractionPolicyError['code'], message: string) { super(message); this.code = code; }
 }
 
+/**
+ * Why an extraction attempt failed, as the code its run and memory health keep: PROVIDER_REJECTED_REQUEST (HTTP 400),
+ * PROVIDER_AUTH, MODEL_UNAVAILABLE, RATE_LIMITED, PROVIDER_UNAVAILABLE, PROVIDER_UNREACHABLE, NO_CREDENTIAL, TIMEOUT,
+ * OUTPUT_LIMIT, REFUSED, INCOMPLETE, INVALID_OUTPUT, UNSUPPORTED_QUOTE, INPUT_TOO_LARGE or EXTRACTION_FAILED.
+ */
+export class ExtractionFailure extends Error {
+  readonly code: string;
+  constructor(code: string, message: string, options?: { cause?: unknown }) { super(message, options); this.name = 'ExtractionFailure'; this.code = code; }
+}
+export function extractionFailureCode(error: unknown): string {
+  const value = error as any, message = String(value?.message ?? value ?? '');
+  if (value instanceof ExtractionFailure) return value.code;
+  if (value?.name === 'TimeoutError') return 'TIMEOUT';
+  const status = Number.isInteger(value?.status) ? value.status : Number(/\((?:HTTP )?(\d{3})\)/u.exec(message)?.[1]);
+  if (status === 400 || status === 422) return 'PROVIDER_REJECTED_REQUEST';
+  if (status === 401 || status === 403) return 'PROVIDER_AUTH';
+  if (status === 404 || /not installed or registered/u.test(message)) return 'MODEL_UNAVAILABLE';
+  if (status === 408 || status === 504) return 'TIMEOUT';
+  if (status === 429) return 'RATE_LIMITED';
+  if (status >= 500) return 'PROVIDER_UNAVAILABLE';
+  if (/could not be reached|fetch failed|ECONNREFUSED|ENOTFOUND/u.test(message)) return 'PROVIDER_UNREACHABLE';
+  if (/Add a (?:key|.* credential)/u.test(message)) return 'NO_CREDENTIAL';
+  if (/fabricated or mismatched evidence quotation|Unsupported extraction quote/u.test(message)) return 'UNSUPPORTED_QUOTE';
+  if (/invalid structured proposals|invalid JSON|Unresolved extraction entity|capability probe|batch exceeds quota/u.test(message)) return 'INVALID_OUTPUT';
+  if (/exceeds the configured input bound/u.test(message)) return 'INPUT_TOO_LARGE';
+  if (/output bound/u.test(message)) return 'OUTPUT_LIMIT';
+  return 'EXTRACTION_FAILED';
+}
+/** The failure an adapter reports: a policy denial or a cancellation stays as it is, anything else gets its code. */
+export function extractionFailure(error: unknown): unknown {
+  if (error instanceof ExtractionFailure || error instanceof ExtractionPolicyError || (error as any)?.name === 'AbortError') return error;
+  return new ExtractionFailure(extractionFailureCode(error), String((error as any)?.message ?? error), { cause: error });
+}
+
 export function exactOccurrence(text: string, quote: string, occurrence: number): boolean {
   let from = 0;
   for (let index = 0; index <= occurrence; index++) {

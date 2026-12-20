@@ -13,3 +13,15 @@ export async function forkCodex(session:Session){
     const nativeId=result?.thread?.id;if(typeof nativeId!=='string'||!nativeId||nativeId===session.nativeId)throw new Error('The provider did not confirm a new native session');return nativeId;
   }finally{await process.close();}
 }
+/** Native AntiGravity ACP conversation fork. */
+export async function forkAntigravity(session:Session){
+  if(session.provider!=='antigravity'||!session.nativeId||session.temporary||limitedControlled(session)||['working','starting','waiting','stopping'].includes(session.status))throw new Error('A native fork needs an idle, saved, local AntiGravity conversation with provider history');
+  const proc=new RpcProcess(providerExecutable('antigravity'),['acp'],session.cwd,process.env,{jsonrpc:true});proc.on('fault',()=>{});
+  try{
+    await proc.request('initialize',{protocolVersion:1,clientCapabilities:{},clientInfo:{name:'pal-fork',title:'PAL',version:buildIdentity().version}},20000);
+    const result=await proc.request('session/fork',{sessionId:session.nativeId,cwd:session.cwd},30000);
+    const nativeId=result?.sessionId;if(typeof nativeId!=='string'||!nativeId||nativeId===session.nativeId)throw new Error('The provider did not confirm a new native session');
+    await proc.request('session/close',{sessionId:nativeId},2000).catch(()=>{});
+    return nativeId;
+  }finally{await proc.close();}
+}

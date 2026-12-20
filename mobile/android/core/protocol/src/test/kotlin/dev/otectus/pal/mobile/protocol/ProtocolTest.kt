@@ -48,6 +48,19 @@ class ProtocolTest {
         assertTrue(legacy.required)
     }
 
+    @Test fun aUsageLimitWaitDecodesAndIsAbsentFromOlderDesktops() {
+        val paused = WireCodec.json.decodeFromString<Session>("""{"id":"s","provider":"claude","title":"Work","status":"interrupted","quotaWait":{"id":"w","provider":"claude","window":"five_hour","rejectedAt":1,"resetAt":2,"dueAt":3,"estimated":true,"state":"waiting","attempts":0,"unknownLater":1}}""")
+        assertEquals("claude", paused.quotaWait?.provider)
+        assertEquals(3L, paused.quotaWait?.dueAt)
+        assertTrue(paused.quotaWait!!.estimated)
+        assertEquals("waiting", paused.quotaWait?.state)
+        assertNull(WireCodec.json.decodeFromString<Session>("""{"id":"s","provider":"claude","title":"Work","status":"idle","quotaWait":null}""").quotaWait)
+        assertNull(WireCodec.json.decodeFromString<Session>("""{"id":"s","provider":"claude","title":"Work","status":"idle"}""").quotaWait)
+        // PAL's own note of the continuation it sent belongs to the conversation, on PAL's side.
+        val note = Message(id = "m", sessionId = "s", role = "user", kind = "continuation", text = "Claude Code’s usage limit reset.", revision = "1", time = 1)
+        assertTrue(note.isConversationMessage()); assertTrue(note.isAutomaticContinuation()); assertFalse(note.isDelegationUpdate())
+    }
+
     @Test fun welcomeNegotiatesPasswordlessSendsWithoutAssumingOldBrokerSupport() {
         val legacy = """{"v":1,"type":"welcome","authSessionId":"auth","expiresAt":1,"epoch":"1","desktopId":"desktop","scopeVersion":"1","protocol":{"major":1,"minor":0},"operations":["sessions.send"]}"""
         val legacyWelcome = WireCodec.json.decodeFromString<Welcome>(legacy)

@@ -693,3 +693,29 @@ test("importing pre-graph memories keeps a saved note the person's unless it car
   assert.equal(role("turn-word"), "assistant");
   assert.equal(role("turn-user"), "user");
 });
+test("reopening canonical resets retryable outbox backoff and outbox_retry targets one backend", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "pal-graph-retry-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const c = new Canonical(directory);
+  const scope = c.registerScope({ key: "fixture", label: "Fixture" }).id;
+  c.observeText({ scope_id: scope, text: "Vector outbox retry test.", role: "user" });
+  const graphJob = c.claimJob({ backend: "graph" });
+  const vectorJob = c.claimJob({ backend: "vector" });
+  assert.ok(graphJob && "id" in graphJob && typeof graphJob.id === "string");
+  assert.ok(vectorJob && "id" in vectorJob && typeof vectorJob.id === "string");
+  c.finishJob({ id: graphJob.id, error: "BACKEND_UNAVAILABLE" });
+  c.finishJob({ id: vectorJob.id, error: "BACKEND_UNAVAILABLE" });
+  const future = Date.now() * 1000 + 300_000_000;
+  c.run("UPDATE outbox SET next_retry_us=? WHERE id IN (?,?)", future, graphJob.id, vectorJob.id);
+
+  assert.equal(c.claimJob({ backend: "vector" }), null, "backoff prevents immediate reclaim before outbox_retry");
+  assert.deepEqual(await c.call("outbox_retry", { backend: "vector" }), { rescheduled: 1 });
+  assert.equal(c.one("SELECT next_retry_us FROM outbox WHERE id=?", vectorJob.id).next_retry_us, 0);
+  assert.equal(c.one("SELECT next_retry_us FROM outbox WHERE id=?", graphJob.id).next_retry_us, future, "graph job backoff is untouched");
+
+  c.close();
+  const reopened = new Canonical(directory);
+  t.after(() => reopened.close());
+  assert.equal(reopened.one("SELECT next_retry_us FROM outbox WHERE id=?", graphJob.id).next_retry_us, 0, "reopening resets retryable outbox backoff");
+  assert.ok(reopened.claimJob({ backend: "graph" }), "graph job is claimable immediately after reopen");
+});

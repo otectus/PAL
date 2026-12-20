@@ -75,6 +75,8 @@ const rules: Record<
     qualifiers: [],
   },
 };
+/** Every qualifier some predicate registers, in registration order. */
+export const qualifierNames = [...new Set(Object.values(rules).flatMap((r) => r.qualifiers))];
 export function validateClaim(c: Claim) {
   const r = rules[c.predicate];
   if (

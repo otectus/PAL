@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
-import type {
-  ArtifactKind, BackendHealth, VectorArtifact, VectorArtifactMetadata, VectorDistance, VectorHit, VectorQuery, VectorRepository,
+import {
+  ARTIFACT_KINDS,
+  type ArtifactKind, type BackendHealth, type VectorArtifact, type VectorArtifactMetadata, type VectorDistance, type VectorHit, type VectorQuery, type VectorRepository,
 } from './contracts.ts';
 
 export interface QdrantVectorConfig {
@@ -40,14 +41,14 @@ const METADATA_KEYS = new Set([
   'ownerId', 'scopeId', 'artifactKind', 'artifactId', 'contentRevision', 'embeddingFingerprint', 'generation', 'sensitivity',
   'validFromUs', 'validToUs', 'sourceGeneration', 'erasureEpoch', 'expiresAtUs',
 ]);
-const ARTIFACT_KINDS = new Set<ArtifactKind>(['assertion', 'episode_summary', 'topic_summary', 'entity_description', 'conversation', 'saved', 'episode', 'topic']);
+const SUPPORTED_ARTIFACT_KINDS = new Set<ArtifactKind>(ARTIFACT_KINDS);
 
 function validateMetadata(metadata: VectorArtifactMetadata) {
   for (const key of Object.keys(metadata)) if (!METADATA_KEYS.has(key)) throw new TypeError(`Unexpected vector payload field ${key}`);
   for (const key of ['ownerId', 'scopeId', 'artifactId', 'embeddingFingerprint', 'sensitivity'] as const) {
     if (!metadata[key] || metadata[key].length > 512) throw new TypeError(`${key} must be a nonempty bounded string`);
   }
-  if (!ARTIFACT_KINDS.has(metadata.artifactKind)) throw new TypeError('Unsupported artifact kind');
+  if (!SUPPORTED_ARTIFACT_KINDS.has(metadata.artifactKind)) throw new TypeError(`Unsupported artifact kind: ${metadata.artifactKind}`);
   for (const key of ['contentRevision', 'generation', 'sourceGeneration', 'erasureEpoch'] as const) {
     if (!Number.isSafeInteger(metadata[key]) || metadata[key] < 0) throw new TypeError(`${key} must be a non-negative safe integer`);
   }

@@ -27,6 +27,7 @@ import {
   parse,
   safeText,
   fail,
+  MemoryError,
   strict,
   entityTypes,
   predicates,
@@ -62,6 +63,9 @@ const uuid = () => randomUUID(),
   },
   unpackVector = (bytes: Uint8Array) =>
     new Float32Array(bytes.byteOffset % 4 ? bytes.slice().buffer : bytes.buffer, bytes.byteOffset % 4 ? 0 : bytes.byteOffset, bytes.byteLength >> 2);
+/** How extraction may name the speaker of a user's message, and the words that refer to them in it. */
+const selfReferences = new Set(["i", "me", "myself", "user", "the user", "owner", "the owner"]);
+const firstPerson = /(?:^|[^\p{L}\p{N}])(?:i|me|my|myself|mine)(?=[^\p{L}\p{N}]|$)/u;
 export class Canonical {
   db: DatabaseSync;
   directory: string;
@@ -143,6 +147,7 @@ export class Canonical {
     this.run(
       "UPDATE outbox SET state='pending',lease_until_us=NULL WHERE state='leased'",
     );
+    this.run("UPDATE outbox SET next_retry_us=0 WHERE state='retryable'");
     this.run("UPDATE extraction_runs SET status='pending' WHERE status='running'");
     // A crash between freeze and archive leaves consolidation for the bounded retry path.
     this.run(
@@ -185,8 +190,9 @@ export class Canonical {
     const policy = this.epoch("policy"),
       erasure = this.epoch("erasure"),
       // A configuration change (includeDenied) also gives a fresh start to runs refused by the old route and
-      // to runs that gave up after their last attempt failed.
-      statuses = ["pending", "running", "retryable", "revoked", ...(includeDenied ? ["denied", "failed"] : [])];
+      // to runs that gave up after their last attempt failed. A validated run is one whose proposals were never
+      // applied: before 0.1.6 a run was validated first and stayed so when applying failed, and nothing took it up.
+      statuses = ["pending", "running", "validated", "retryable", "revoked", ...(includeDenied ? ["denied", "failed"] : [])];
     let rescheduled = 0;
     for (const run of this.all(
       `SELECT x.*,o.erased AS source_erased,o.payload_id,p.erased AS payload_erased FROM extraction_runs x JOIN observations o ON o.id=x.observation_id LEFT JOIN payloads p ON p.id=o.payload_id WHERE x.status IN (${statuses.map(() => "?").join(",")}) ORDER BY x.revision,x.id`,
@@ -1433,9 +1439,11 @@ export class Canonical {
    * Conservative semantic grounding for model-proposed claims: the quoted
    * sentence must be a direct, unquoted, non-interrogative, non-hypothetical
    * first-hand statement whose negation matches the proposal and which contains
-   * the named entities and a cue for the registered predicate. This is a
-   * candidate gate, not a certificate of natural-language meaning. Returns the
-   * first check that fails, or null for a grounded claim.
+   * the named entities and a cue for the registered predicate. The speaker of a
+   * user's message, however the model labels them, is present only as their own
+   * "I", "me" or "my". This is a candidate gate, not a certificate of
+   * natural-language meaning. Returns the first check that fails, or null for a
+   * grounded claim.
    */
   grounding(e: Row, claim: Claim): string | null {
     const body: string = this.one(
@@ -1450,9 +1458,15 @@ export class Canonical {
     if (end < points.length && /[.!?]/u.test(points[end] ?? "")) end++;
     const sentence = normalized(points.slice(start, end).join("")),
       quotation = normalized(e.witness);
-    const object = normalized(claim.object?.name ?? String(claim.value));
+    const object = normalized(claim.object?.name ?? String(claim.value)),
+      subject = normalized(claim.subject.name);
     if (!quotation.includes(object)) return "value not in the quoted span";
-    if (!quotation.includes(normalized(claim.subject.name)) && !/\bthis project\b/u.test(quotation)) return "subject not in the quoted span";
+    // A model names the speaker "I", "me" or "user" as it likes. Any of those is present only as the user's own
+    // first-person word: a letter inside "Build" or "implement" is not, nor "the user" someone else's message speaks of.
+    const present = claim.subject.type === "User" && selfReferences.has(subject)
+      ? e.trust === "explicit_user" && firstPerson.test(quotation)
+      : quotation.includes(subject) || /\bthis project\b/u.test(quotation);
+    if (!present) return "subject not in the quoted span";
     // Questions, including interrogative clauses without a terminal question mark.
     if (/\?/u.test(sentence) || /^(?:do|does|did|is|are|was|were|am|can|could|should|would|will|shall|may|might|must|has|have|had|who|whom|whose|what|when|where|why|which|how|whether)\b/u.test(sentence) ||
       /\b(?:i wonder|wondering|not sure (?:if|whether)|asked (?:if|whether)|ask (?:if|whether)|unsure)\b/u.test(sentence)) return "question";
@@ -4062,8 +4076,30 @@ export class Canonical {
     const run=this.one('SELECT x.*,o.scope_id,o.erased FROM extraction_runs x JOIN observations o ON o.id=x.observation_id WHERE x.id=?',p.id);
     if(!run.id||run.erased||!['running','validated'].includes(run.status)||run.policy_epoch!==this.epoch('policy')||run.erasure_epoch!==this.epoch('erasure'))fail('SOURCE_CHANGED','Extraction source changed');
     if(!Array.isArray(p.proposals)||p.proposals.length>32)fail('INVALID_ARGUMENT','Extraction batch exceeds quota');
-    return this.tx(()=>{this.batchTransaction=true;try{const results=p.proposals.map((proposal:Row)=>{
+    return this.tx(()=>{this.batchTransaction=true;try{const results:Row[]=[];let skipped=0;
+    for(const proposal of p.proposals as Row[]){
       if(proposal.witness?.observation_id!==run.observation_id)fail("SOURCE_CHANGED","Extraction witness differs from source");
+      // A claim the ontology refuses (a subject or object of the wrong type, an unregistered qualifier or state) is
+      // left out before anything is written, not the message with it. A quotation the source does not contain still
+      // refuses the whole batch (F-012), as does a changed source.
+      if(!proposal.statement&&!this.admissibleClaim(proposal.claim)){skipped++;continue;}
+      results.push(this.applyProposal(run,proposal));
+    }
+      if(p.identity)this.extractionResult({id:run.id,identity:p.identity,prompt_version:p.prompt_version,parser_version:p.parser_version});
+      const coverage=p.coverage;
+      if(coverage&&(coverage.start!==run.covered_codepoints||!Number.isSafeInteger(coverage.end)||coverage.end<=coverage.start||coverage.end>coverage.total))fail("SOURCE_CHANGED","Extraction coverage changed");
+      // A run that succeeds sheds the code of an earlier failed attempt; one that left proposals out says so.
+      this.run("UPDATE extraction_runs SET status=?,covered_codepoints=?,error_code=? WHERE id=?",coverage&&coverage.end<coverage.total?'pending':'complete',coverage?.end??run.covered_codepoints,
+        skipped||run.error_code==='PROPOSALS_SKIPPED'?'PROPOSALS_SKIPPED':null,run.id);
+      return results;}finally{this.batchTransaction=false;}});
+  }
+  /** Whether remember's own claim checks would accept this proposed claim. */
+  admissibleClaim(raw:unknown){
+    try{validateClaim(parse(claimSchema,raw));return true;}
+    catch(error){if(error instanceof MemoryError&&error.code==="INVALID_ARGUMENT")return false;throw error;}
+  }
+  /** One extraction proposal, inside applyExtraction's transaction. */
+  applyProposal(run:Row,proposal:Row){
       if(proposal.statement)return createStatement(this,run.scope_id,proposal,this.one("SELECT transaction_us FROM commits WHERE revision=?",this.revision).transaction_us);
       const {extractor_hints,additional_witnesses,...params}=proposal;
       const extra=(additional_witnesses||[]).map((w:Row)=>{
@@ -4078,12 +4114,6 @@ export class Canonical {
       if(extractor_hints && [extractor_hints.importance,extractor_hints.durability].every(n=>Number.isFinite(n)&&n>=0&&n<=1))
         this.run("INSERT OR REPLACE INTO memory_extractor_hints VALUES (?,?,?,?)",result.id,run.id,extractor_hints.importance,extractor_hints.durability);
       return result;
-    });
-      if(p.identity)this.extractionResult({id:run.id,identity:p.identity,prompt_version:p.prompt_version,parser_version:p.parser_version});
-      const coverage=p.coverage;
-      if(coverage&&(coverage.start!==run.covered_codepoints||!Number.isSafeInteger(coverage.end)||coverage.end<=coverage.start||coverage.end>coverage.total))fail("SOURCE_CHANGED","Extraction coverage changed");
-      this.run("UPDATE extraction_runs SET status=?,covered_codepoints=? WHERE id=?",coverage&&coverage.end<coverage.total?'pending':'complete',coverage?.end??run.covered_codepoints,run.id);
-      return results;}finally{this.batchTransaction=false;}});
   }
   retry(p:Row){
     if(p.scope_id)this.scope(p.scope_id);
@@ -4535,6 +4565,10 @@ export class Canonical {
         extraction_failed: this.one(
           "SELECT COUNT(*) AS n FROM extraction_runs WHERE status='failed'",
         ).n,
+        // Why queued runs failed, and how many finished with proposals left out.
+        extraction_errors: Object.fromEntries(this.all(
+          "SELECT error_code,COUNT(*) AS n FROM extraction_runs WHERE error_code IS NOT NULL AND (status IN ('retryable','failed') OR status='complete' AND error_code='PROPOSALS_SKIPPED') GROUP BY error_code ORDER BY error_code",
+        ).map((row) => [row.error_code, row.n])),
       },
       erasure_registry: {
         // Unresolved legacy selectors need an explicit review; they are never widened silently.
@@ -5146,6 +5180,15 @@ export class Canonical {
         return this.applyExtraction(p);
       case "retry":
         return this.retry(p);
+      case "outbox_retry":
+        if (p.backend !== undefined && !["graph", "vector"].includes(p.backend))
+          fail("INVALID_ARGUMENT", "Unknown backend");
+        return this.queue(() => {
+          const result = p.backend
+            ? this.run("UPDATE outbox SET next_retry_us=0 WHERE state='retryable' AND backend=?", p.backend)
+            : this.run("UPDATE outbox SET next_retry_us=0 WHERE state='retryable'");
+          return { rescheduled: Number(result.changes) };
+        });
       case "extraction_reconcile":
         return this.queue(() => this.reconcileExtraction(p.include_denied === true));
       case "effective_scopes":

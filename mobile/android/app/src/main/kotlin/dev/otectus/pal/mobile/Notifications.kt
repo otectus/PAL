@@ -90,6 +90,10 @@ internal object PALNotifications {
             "complete" -> Triple(COMPLETIONS, context.getString(R.string.notice_reply_ready), notice.title ?: context.getString(R.string.notice_a_conversation_finished))
             "error" -> Triple(PROBLEMS, context.getString(R.string.notice_a_conversation_reported_a_problem), context.getString(R.string.notice_open_pal_to_review_activity, notice.title ?: context.getString(R.string.current_conversation)))
             "interrupted" -> Triple(PROBLEMS, context.getString(R.string.notice_a_conversation_stopped), notice.title ?: context.getString(R.string.current_conversation))
+            // Paused at a usage limit: when the desktop continues it, in this phone's zone.
+            "quota" -> Triple(PROBLEMS, context.getString(R.string.usage_limit_notice_title), context.getString(R.string.usage_limit_notice_text,
+                notice.title ?: context.getString(R.string.current_conversation),
+                (notice.dueAt?.takeIf { it > 0 }?.let { at -> usageLimitTime(context, at).second } ?: "—").let { if (notice.estimated) context.getString(R.string.usage_limit_estimated, it) else it }))
             "timer" -> Triple(TIMERS, context.getString(R.string.desktop_timer), notice.label ?: context.getString(R.string.notice_your_desktop_timer_finished))
             else -> return null
         }

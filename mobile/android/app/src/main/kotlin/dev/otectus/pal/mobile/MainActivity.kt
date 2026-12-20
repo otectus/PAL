@@ -1228,6 +1228,18 @@ internal fun ChatScreen(repository: PALRepository, state: MobileState, session: 
                     Text(stringResource(R.string.conversation_refresh_failed))
                 }
                 session.error?.let { Text(it, color = MaterialTheme.colorScheme.error, maxLines = 3, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(horizontal = PALLayout.gutter)) }
+                // Paused at the provider's usage limit: the desktop continues the task itself. Cancel uses Stop.
+                session.quotaWait?.let { wait ->
+                    UsageLimitNotice(wait, stoppingLocally || stopPending, if (state.supports("sessions.stop") && state.connection is ConnectionState.Online) ({
+                        stoppingLocally = true
+                        scope.launch {
+                            try { repository.mutate("sessions.stop", buildJsonObject { put("sessionId", session.id) }, session.title) }
+                            catch (cancelled: CancellationException) { throw cancelled }
+                            catch (failure: Exception) { error = failure.message }
+                            finally { stoppingLocally = false }
+                        }
+                    }) else null)
+                }
                 if (storedDraft.conflict) Surface(
                     color = MaterialTheme.colorScheme.errorContainer,
                     modifier = Modifier.fillMaxWidth().padding(horizontal = PALLayout.groupGap),

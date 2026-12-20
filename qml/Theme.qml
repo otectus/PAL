@@ -156,7 +156,6 @@ QtObject {
     readonly property int conversationMinimum: 416
     readonly property int settingsRailMinimum: 216
     readonly property int settingsRailWidth: 220
-    readonly property int sessionRowHeight: 76
     readonly property int avatarSmall: 44
     readonly property int avatarMedium: 52
     readonly property int lineNumberWidth: 52

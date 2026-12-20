@@ -4,6 +4,8 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Shapes
 import "Labels.js" as Labels
+import "TimeText.js" as TimeText
+import "UsageLimit.js" as UsageLimit
 Item {
     id: chat
     objectName:"chatView"
@@ -100,6 +102,13 @@ Item {
     }
     Component.onCompleted: syncApprovals()
     property bool busy: ["starting","working","waiting","stopping"].indexOf(App.session.status)>=0 || pendingApprovals.some(approval => approval.sessionId === App.selectedId)
+    // A task its provider paused at a usage limit (broker/quota.ts): PAL continues it after the reset, without a message.
+    readonly property var quotaWait: UsageLimit.wait(App.session)
+    property double quotaNow: Date.now()
+    readonly property string quotaLine: quotaWait ? UsageLimit.line(App.session, quotaNow, TimeText.twelveHours(App.state.settings?.time?.clockFormat || "system"), Qt.locale().amText, Qt.locale().pmText) : ""
+    onQuotaWaitChanged: quotaNow = Date.now()
+    // "Tomorrow" becomes "today" at midnight.
+    Timer { interval: 60000; repeat: true; running: !!chat.quotaWait; onTriggered: chat.quotaNow = Date.now() }
     // A provider whose follow-ups queue while a turn runs (the broker's provider description says which).
     readonly property bool canSendWhileBusy: ((App.state.providerTraits || {})[App.session.provider]?.queue ?? App.session.provider === "ollama") && App.session.status !== "stopping"
     property bool linked: App.session.mode==="linked"
@@ -247,6 +256,7 @@ Item {
     readonly property string spokenStatus: {
         if (!sessionId) return ""
         if (busy || !App.connected || App.brokerUnresponsive) return activityStatus()
+        if (quotaWait) return quotaLine
         switch (App.session.status) {
         case "error": return qsTr("The turn failed. Details are in the conversation.")
         case "interrupted": return qsTr("The turn was interrupted.")
@@ -564,6 +574,18 @@ Item {
             CButton { text:"Details"; quiet:true; implicitHeight:Theme.compactHeight; onClicked:providerProblem.open() }
         }
     }
+    // Waiting for a usage limit is not waiting for a person: no request is open, and nothing needs an answer.
+    Rectangle {
+        objectName:"quotaWait";visible:!!chat.quotaWait;Layout.fillWidth:true;implicitHeight:quotaRow.implicitHeight+2*Theme.space2
+        radius:Theme.radiusControl;color:Theme.surface;border.color:Theme.activeBorder
+        RowLayout {
+            id:quotaRow; x:Theme.space3; y:Theme.space2; width:parent.width - 2*x; spacing:Theme.space2
+            CText { objectName:"quotaWaitText";text:chat.quotaLine;color:Theme.accentText;font.pixelSize:Theme.secondary }
+            CButton { objectName:"cancelAutoResume";visible:chat.quotaWait?.state!=="checking";text:"Cancel auto-resume";quiet:true;implicitHeight:Theme.compactHeight
+                help:"Keep this conversation paused. Send a message to continue it yourself."
+                onClicked:App.rpc("session.cancelResume",{id:App.selectedId}) }
+        }
+    }
     RowLayout {
         visible:!!App.session.remote;Layout.fillWidth:true
         CText { Layout.fillWidth:true;text:"Mobile restrictions remain active for this session, including desktop turns.";color:Theme.amber;font.pixelSize:Theme.secondary }
@@ -617,7 +639,7 @@ Item {
                 required property int index
                 required property var entry
                 readonly property var message: entry
-                readonly property bool authoredByUser: entry.role === "user" && entry.kind !== "delegation"
+                readonly property bool authoredByUser: entry.role === "user" && entry.kind !== "delegation" && entry.kind !== "continuation"
                 width: Math.max(0, scroll.width - Theme.minimumTarget)
                 height: messageCard.implicitHeight
 

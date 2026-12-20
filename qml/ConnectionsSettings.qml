@@ -32,7 +32,7 @@ ColumnLayout {
                     Layout.fillWidth:true;spacing:Theme.space1
                     CText { text:(modelData==="codex"?"Codex":modelData==="antigravity"?"AntiGravity":"Claude Code")+" · "+(capability.available?"Ready":"Unavailable");color:capability.available?Theme.accentText:Theme.amber;font.weight:Font.DemiBold }
                     CText { text:capability.version||capability.error||"Checking installed CLI…";color:Theme.muted;font.pixelSize:Theme.secondary }
-                    CText { visible:modelData==="antigravity";text:"Sign in with agy in a terminal first. Headless actions that need approval are skipped unless allowed in AntiGravity or PAL’s CLI bypass is enabled. Desktop only; text attachments supported.";color:Theme.muted;font.pixelSize:Theme.secondary }
+                    CText { visible:modelData==="antigravity";text:"Sign in with agy in a terminal first. Runs over ACP with persistent sessions, pasted/attached images, interactive tool approvals, PAL MCP tools (memory, notes, clock), history import and native branching.";color:Theme.muted;font.pixelSize:Theme.secondary;wrapMode:Text.Wrap;Layout.fillWidth:true }
                 }
             }
         }

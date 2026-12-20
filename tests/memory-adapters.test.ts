@@ -16,7 +16,7 @@ import { parseKittySnapshot } from '../broker/graph-memory/adapters/kitty.ts';
 import { LiveObservationFactory, LiveWorkspaceState } from '../broker/graph-memory/adapters/live.ts';
 import { inspectGitCheckout } from '../broker/graph-memory/adapters/workspace.ts';
 import { pointId as servicePointId } from '../broker/graph-memory/client.ts';
-import type { GraphProjectionMutation, VectorArtifactMetadata } from '../broker/graph-memory/adapters/contracts.ts';
+import { ARTIFACT_KINDS, type ArtifactKind, type GraphProjectionMutation, type VectorArtifactMetadata } from '../broker/graph-memory/adapters/contracts.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -219,4 +219,57 @@ test('extraction resolves registered cloud aliases and preserves explicit model 
     assert.equal(result.endpointClass, 'ollama_cloud');
     assert.equal(requests.filter(r => r.path === '/api/chat').length, 2);
   }
+});
+
+test('QdrantVectorRepository accepts every ArtifactKind including statement and derived_summary and rejects unknown kinds', async () => {
+  const collections = new Set<string>();
+  const storedPoints = new Map<string, any>();
+  const fetch: typeof globalThis.fetch = async (input, init = {}) => {
+    const url = new URL(String(input)), method = init.method ?? 'GET', body = init.body ? JSON.parse(String(init.body)) : undefined;
+    const collectionMatch = url.pathname.match(/^\/collections\/([^/]+)$/u);
+    if (url.pathname === '/') return jsonResponse({ version: '1.19.1' });
+    if (url.pathname === '/collections') return jsonResponse({ result: { collections: [...collections].map(name => ({ name })) } });
+    if (collectionMatch && method === 'GET') return collections.has(collectionMatch[1]) ? jsonResponse({ result: { config: { params: { vectors: { size: 3, distance: 'Cosine' } } } } }) : jsonResponse({ status: 'missing' }, 404);
+    if (collectionMatch && method === 'PUT') { collections.add(collectionMatch[1]); return jsonResponse({ status: 'ok' }); }
+    if (url.pathname.endsWith('/index')) return jsonResponse({ status: 'ok' });
+    if (url.pathname.endsWith('/points') && method === 'PUT') {
+      for (const point of body.points) storedPoints.set(point.id, point);
+      return jsonResponse({ status: 'ok' });
+    }
+    if (url.pathname.endsWith('/points/query')) {
+      const requestedKind = body.filter.must.find((c: any) => c.key === 'artifact_kind')?.match?.any?.[0];
+      const matches = [...storedPoints.values()]
+        .filter(point => !requestedKind || point.payload.artifact_kind === requestedKind)
+        .map(point => ({ id: point.id, score: 0.95, payload: point.payload }));
+      return jsonResponse({ result: { points: matches } });
+    }
+    return jsonResponse({ status: 'ok' });
+  };
+  const repository = new QdrantVectorRepository({ endpoint: 'http://127.0.0.1:6333', apiKey: 'secret', dimension: 3, distance: 'Cosine', fetch });
+  assert.ok(ARTIFACT_KINDS.includes('statement'));
+  assert.ok(ARTIFACT_KINDS.includes('derived_summary'));
+  for (const [index, artifactKind] of ARTIFACT_KINDS.entries()) {
+    const metadata: VectorArtifactMetadata = {
+      ownerId: 'owner', scopeId: 'scope', artifactKind, artifactId: `artifact-${index}`, contentRevision: index + 1,
+      embeddingFingerprint: 'b'.repeat(64), generation: 1, sensitivity: 'cloud_allowed', validFromUs: null, validToUs: null,
+      sourceGeneration: 1, erasureEpoch: 1, expiresAtUs: null,
+    };
+    const pointId = artifactPointId(metadata);
+    await repository.publish({ pointId, vector: [1, 0, 0], metadata });
+    const hits = await repository.query({
+      vector: [1, 0, 0], ownerId: 'owner', scopeIds: ['scope'], artifactKinds: [artifactKind],
+      embeddingFingerprint: 'b'.repeat(64), generation: 1, currentErasureEpoch: 1, nowUs: 10,
+    });
+    assert.equal(hits.length, 1);
+    assert.equal(hits[0].metadata.artifactKind, artifactKind);
+  }
+  const invalidMetadata: VectorArtifactMetadata = {
+    ownerId: 'owner', scopeId: 'scope', artifactKind: 'bogus_kind' as ArtifactKind, artifactId: 'artifact-invalid', contentRevision: 1,
+    embeddingFingerprint: 'b'.repeat(64), generation: 1, sensitivity: 'cloud_allowed', validFromUs: null, validToUs: null,
+    sourceGeneration: 1, erasureEpoch: 1, expiresAtUs: null,
+  };
+  await assert.rejects(
+    repository.publish({ pointId: artifactPointId(invalidMetadata), vector: [1, 0, 0], metadata: invalidMetadata }),
+    /Unsupported artifact kind: bogus_kind/,
+  );
 });

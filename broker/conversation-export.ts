@@ -27,7 +27,7 @@ export function exportConversation(store: Store, sessionId: string, assistantNam
   if (!messages.length) throw new Error('There is nothing to export yet');
   const markdown = format === 'markdown', when = (time: number) => new Date(time).toISOString().replace('T', ' ').slice(0, 16) + ' UTC';
   // A delegation row is user-role, but PAL wrote it; it is labelled the way the conversation shows it.
-  const author = ({ role, kind }: { role: string; kind?: string }) => kind === 'delegation' ? assistantName + ' · Delegation update' : role === 'user' ? 'You' : role === 'tool' ? 'Tool activity' : assistantName;
+  const author = ({ role, kind }: { role: string; kind?: string }) => kind === 'delegation' ? assistantName + ' · Delegation update' : kind === 'continuation' ? assistantName + ' · Automatic continuation' : role === 'user' ? 'You' : role === 'tool' ? 'Tool activity' : assistantName;
   const parts: string[] = markdown
     ? [`# ${session.title}`, '', `_Exported from PAL on ${when(Date.now())} · ${session.provider}${session.model ? ' · ' + session.model : ''} · ${session.cwd}_`]
     : [session.title, `Exported from PAL on ${when(Date.now())} · ${session.provider}${session.model ? ' · ' + session.model : ''} · ${session.cwd}`];

@@ -284,17 +284,23 @@ test('P13 Claude: every turn’s private prompt file has a new sample, snapshot 
   for (const list of args) { assert.equal(list[list.indexOf('--system-prompt-snapshot') + 1], 'off'); assert.doesNotMatch(JSON.stringify(list), /pal_time_context|sampled_at/, 'nothing about time is on the command line'); }
   assert.ok(args[1].includes('--resume'));
 });
-test('P14 AntiGravity: a fresh sample per message, described as that and not as a clock tool', async t => {
+test('P14 AntiGravity: a fresh sample per message over ACP, plus auto-approved time_now', async t => {
   const f = await cli(t), old = process.env.PAL_ANTIGRAVITY_BIN; process.env.PAL_ANTIGRAVITY_BIN = resolve('tests/fixtures/antigravity.mjs'); t.after(() => { if (old === undefined) delete process.env.PAL_ANTIGRAVITY_BIN; else process.env.PAL_ANTIGRAVITY_BIN = old; });
   const session = { ...f.session, provider: 'antigravity', model: 'fixture-model', title: 'T', mode: 'managed', status: 'idle', created: 0, updated: 0, draft: '', scroll: 0 } as Session, written: string[] = [];
   const adapter = new AntigravityAdapter(session, f.hooks); t.after(() => adapter.close());
-  const capture = async (text: string) => { const sending = adapter.send(text); const child = adapter.process!; const write = child.write.bind(child); void write; await sending; await adapter.task; };
-  const { RpcProcess } = await import('../broker/wire.ts'), original = RpcProcess.prototype.write;
-  RpcProcess.prototype.write = function (value: any) { if (value?.event === 'user') written.push(value.message.content); return original.call(this, value); }; t.after(() => { RpcProcess.prototype.write = original; });
+  const { RpcProcess } = await import('../broker/wire.ts'), original = RpcProcess.prototype.request;
+  RpcProcess.prototype.request = function (method: string, params: any, timeout?: number, onDispatched?: () => void) {
+    if (method === 'session/prompt' && Array.isArray(params?.prompt)) {
+      written.push(params.prompt.filter((b: any) => b.type === 'text').map((b: any) => b.text).join('\n\n'));
+    }
+    return original.call(this, method, params, timeout, onDispatched);
+  };
+  t.after(() => { RpcProcess.prototype.request = original; });
+  const capture = async (text: string) => { await adapter.send(text); await adapter.task; };
   await capture('hello'); f.clock.pass(600_000); await capture('again');
   assert.deepEqual(written.map(text => field(blocks(text)[0], 'local_datetime')), ['2026-11-21T11:30:00-05:00', '2026-11-21T11:40:00-05:00']);
-  assert.ok(written.every(text => /\n\n(hello|again)$/.test(text)));
-  assert.equal(f.temporal.cliLayer('fixture', true).detail!.refresh, 'once per message');
+  assert.ok(written.every(text => /^(hello|again)\n\n<pal_time_context/.test(text)));
+  assert.equal(f.temporal.cliLayer('fixture', true).detail!.refresh, 'once per message, and time_now');
 });
 
 test('M01–M05 the clock tools: exact, scoped, bounded, and asked about by nobody', async t => {

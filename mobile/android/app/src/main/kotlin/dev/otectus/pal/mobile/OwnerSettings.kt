@@ -550,6 +550,11 @@ private fun DesktopSettingsSection(repository: PALRepository, activity: Fragment
     values.obj("time")?.let { time -> OwnerTimeSettings(time, { label, checked, change -> toggle(label, checked, "time") { on -> put("time", buildJsonObject { change(on) }) } }) { title, change ->
         patch("time", title) { put("time", buildJsonObject(change)) }
     } }
+    // One broker-owned value, the same one Settings › Application shows on the desktop. An older desktop has none.
+    if (values.containsKey("autoResume")) {
+        toggle(strings.getString(R.string.usage_limit_setting), values.isTrue("autoResume"), "companion") { put("autoResume", it) }
+        Text(stringResource(R.string.usage_limit_setting_detail), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
     Text(stringResource(R.string.computer_automatic_approval_all_conversations), style = MaterialTheme.typography.labelLarge)
     toggle(strings.getString(R.string.computer_provider_commands_without_asking), values.isTrue("bypassCliPermissions"), "permissions", reviewEnable = true) { put("bypassCliPermissions", it) }
     toggle(strings.getString(R.string.computer_desktop_actions_without_asking), values.isTrue("bypassComputerPermissions"), "permissions", reviewEnable = true) { put("bypassComputerPermissions", it) }

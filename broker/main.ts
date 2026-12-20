@@ -59,6 +59,8 @@ type Client = FanoutClient<net.Socket> & { role?: string };
 const core = new Core(), fanout = new Fanout<net.Socket>(), clients = fanout.clients as Set<Client>;
 const mobile = new MobileGateway(core);
 await mobile.start().catch(error=>{console.error('PAL remote listener unavailable: '+error.message);});
+// Pending continuations after a provider usage limit resume now that phone authority can be checked; no client is needed.
+core.quota.start();
 // What the person chose to run with PAL; nothing unless they did.
 void core.services.autostart().catch(()=>{});
 const send = (client: Client, data: unknown) => fanout.send(client, data);

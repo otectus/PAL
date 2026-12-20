@@ -170,6 +170,26 @@ data class Session(
     /** This conversation's own time zone (feature time.context.v1); null follows the sending device or the desktop's choice. */
     val timeZone: String? = null,
     val task: SessionTask? = null,
+    /** Set while the provider's usage limit pauses this task; the desktop continues it at [QuotaWait.dueAt] without a message. */
+    val quotaWait: QuotaWait? = null,
+)
+
+/**
+ * A task paused at its provider's usage limit. Times are UTC milliseconds, shown in this phone's zone. `state` is
+ * `waiting` for the reset, `resuming` while the desktop hands the continuation over, `checking` after a desktop
+ * restart. Stop (sessions.stop) cancels the automatic continuation; a message sent from any client replaces it.
+ */
+@Serializable
+data class QuotaWait(
+    val id: String = "",
+    val provider: String = "",
+    val window: String = "unknown",
+    val rejectedAt: Long = 0,
+    val resetAt: Long = 0,
+    val dueAt: Long = 0,
+    val estimated: Boolean = false,
+    val state: String = "waiting",
+    val attempts: Int = 0,
 )
 
 /** W10: an attachment of a conversation's desktop draft: its name, kind and content digest, never a path. */

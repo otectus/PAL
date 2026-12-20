@@ -162,7 +162,9 @@ function claude() {
 }
 
 function antigravity() {
-  if (args.includes('--help')) { console.log('Usage: agy [options]\n  --input-format --output-format --conversation --disable-slash-commands'); return; }
+  if (args.includes('--version')) { console.log('1.5.24'); return; }
+  if (args[0] === 'acp' && args.includes('--help')) { console.log('Start the Agent Client Protocol (ACP) stdio server\n  --stdio'); return; }
+  if (args.includes('--help')) { console.log('Usage: agy [options]\n  acp  Start the Agent Client Protocol (ACP) stdio server'); return; }
   if (args.includes('models')) {
     console.log(['gemini-4-carbon-high\tGemini 4 Carbon (High)', 'gemini-4-carbon-medium\tGemini 4 Carbon (Medium)', 'gemini-3.8-flash-high\tGemini 3.8 Flash (High)'].join('\n'));
     return;

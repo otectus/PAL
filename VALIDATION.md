@@ -1,5 +1,48 @@
 # Validation record
 
+## Graph extraction repairs — November 28, 2026
+
+Branch `audit/memory-2026-11-26` at 4522839, uncommitted, with the usage-limit work below. Node 26.13.1 ran every check. No provider was called: Claude's limits come from its structured-outputs documentation ("JSON Schema limitations" and "Schema complexity limits"), and `tests/memory-extraction.test.ts` holds PAL to them with fake endpoints that refuse what Claude refuses.
+
+What a `VACUUM INTO` copy of the live memory store showed (read only, counts only, deleted afterwards):
+
+- The last extraction Claude answered was at 00:05 on November 21. Desktop 0.1.6 was installed at 00:09, and every extraction since failed. The schema each request carried breaks Claude's documented limits; PAL kept no error body, so the 264 waiting runs record only `MODEL_UNAVAILABLE_OR_INVALID`.
+- 41 runs stayed `validated` after earlier versions failed to save their facts (36 Claude runs from November 18 to 21, 5 `glm-5.3-flash:cloud` runs in October). Nothing took them up again.
+- Of 950 current extracted claims, 16 are accepted and 934 are candidates. Recomputing the acceptance rule for each candidate: 473 have you as their subject, and 439 of their quotations have no "I": instructions and plans (288 are marked planned), which the rule holds as designed. Under the new self-reference rule the same 16 stay accepted and no candidate changes status.
+- 895 memory reviews wait for the daily budget (20,000 output tokens, about 26 reviews a day); that is the setting, not a fault.
+- About 1,240 extraction runs (estimated from consecutive runs of the same message) were set aside while their model call was in flight, because every erasure advances the erasure epoch, and 98,363 of the 98,366 erasures were routine expiry. Not changed: it decides when erased text can no longer reach memory.
+
+| Check | Result |
+| --- | --- |
+| `npm run typecheck` | Exit 0. |
+| `tests/memory-extraction.test.ts` on the code before the fix | 9 of 9 failed; the first with the HTTP 400 the live store recorded. |
+| `tests/memory-extraction.test.ts` | 9 of 9 passed. |
+| The 29 test files that use graph memory | 342 of 342 passed. |
+| `npm test` with `env -u TZ`, outside the private desktop | 1,576 tests: 1,567 passed, 0 failed, 9 skipped (five need the private desktop; the others need OCR data, IndexTTS or the avatar authoring sources). |
+
+Changed, in `broker/graph-memory/`: the extraction schema each API provider is sent and the retry without one (`structured-output.ts`, `adapters/api.ts`), the review schema Claude is sent (`task-providers.ts`), failure codes (`adapters/ollama.ts`, `service.ts`, which also reports `curation.error`), and in `canonical.ts` the health count `queues.extraction_errors`, facts the ontology refuses left out of a batch, `validated` runs rescheduled and the self-reference check; null qualifiers are dropped in `proposals.ts`.
+
+Not run: a real Claude, OpenAI or Gemini extraction (billed, and it needs the owner's approval), Ollama extraction (unchanged), the interface and Android checks (neither changed).
+
+## Automatic resume after usage limits — November 28, 2026
+
+Branch `audit/memory-2026-11-26` at 4522839 with the changes uncommitted. The machine's Node 26.13.1 ran every check; the full Node suite and the interface checks ran on the private virtual desktop (`tools/test-virtual-desktop.sh env -u TZ …`), the Android checks through the project's Gradle wrapper and on the `ci35` emulator (Android 15, 320×640 at 160 dpi, the size CI uses). No provider account, phone or network service was used: the provider signals come from the installed Claude Code 2.1.332 and Codex 0.171.0 (its `app-server generate-json-schema` output) and the Agent SDK reference, and the tests replay them through `tests/fixtures/permissions-cli.mjs`.
+
+| Check | Result |
+| --- | --- |
+| `npm run typecheck`, `npx tsc -p tsconfig.mobile.json`, `node tools/mobile-contract.ts --check` | Exit 0. |
+| `tests/quota-resume.test.ts`, `tests/providers.test.ts` | 35 of 35 and 47 of 47. |
+| `npm test`, twice, with 34 of the 35 usage-limit tests (the delegated-task test came afterwards) | 1,566 tests: 1,552 then 1,553 passed, 8 then 7 failed, 6 skipped, with the machine heavily loaded by the suite's parallel files. The failures differed between the runs (delegation updates DU-4, DU-7 to DU-10 and large ready updates, research "Thorough", document locations DA01–DA03, remote send timeouts, an MCP write reconciliation), and their files passed alone: `delegation-pings` 28 of 28; `research` and `workbench-documents` 26 of 26; `remote`, `mcp-connections` and `research` 74 of 74. |
+| `npm test` on 4522839, in a worktree, under the same load | 1,514 tests: 1,460 passed, 11 failed, 43 skipped. The failures were delegation updates (DU-2, DU-7, DU-8, DU-10, large ready updates), research "Thorough", the MCP write reconciliation and timing checks in other files. |
+| `build/pal-ui-check`, every slot | 149 passed, 0 failed, 9 skipped (they need the live compositor or Spotify); the new `usageLimitResume` slot passed. |
+| `ctest --test-dir build -R qml` | Passed. |
+| Android: `:core:protocol:test :core:data:testDebugUnitTest :app:testDebugUnitTest :app:lintDebug :app:lintRelease :app:lintDev :app:assembleDebug :app:assembleDebugAndroidTest :app:assembleRelease :app:assembleDev` | Build successful. |
+| `:app:connectedDebugAndroidTest` on `ci35`, then the R8 `dev` build installed and started | 124 tests: 116 passed, 8 skipped (seven need a paired desktop and one a screenshot argument, as in CI's emulator job), none failed; the new `UsageLimitTest` passed 5 of 5. The dev build kept running. |
+
+Added: automatic resume after Claude Code and Codex usage limits (`broker/quota.ts`), the setting and **Cancel auto-resume** on the desktop and the phone, the `quotaWait` session field, the `quota` notice and `continuation` transcript rows.
+
+Not run: a real Claude Code or Codex account at its limit, a physical phone, the paired-desktop instrumented tests, the other five `ctest` tests (avatars and motion, which this work does not touch), and `tools/check-install.ts` (no staged install).
+
 ## PAL 2.0.3 — November 26, 2026
 
 The memory audit's follow-up (every item its first report left open, see [docs/memory/audit-2026-11-26.md](docs/memory/audit-2026-11-26.md#addressed-after-the-first-report)) and the version bump to 2.0.3. Node 26.8.2 ran the full suite on the private virtual desktop with `TZ` unset; Node 26.13.1 ran the type checks and the targeted run.

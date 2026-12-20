@@ -88,7 +88,7 @@ const erasedText = '[Content removed by memory erasure]';
  * sent, or a message the person has since forgotten, whose time must not be given away either.
  */
 export function humanSubmission(message: Pick<Message, 'role' | 'kind' | 'timing' | 'text'>) {
-  return message.role === 'user' && !['answer', 'delegation', 'queue-cancelled'].includes(message.kind || '') && message.timing?.origin !== 'broker' && message.text !== erasedText;
+  return message.role === 'user' && !['answer', 'delegation', 'continuation', 'queue-cancelled'].includes(message.kind || '') && message.timing?.origin !== 'broker' && message.text !== erasedText;
 }
 const assistantReply = (message: Message) => message.role === 'assistant' && message.kind !== 'question' && !!message.text.trim() && message.text !== erasedText;
 

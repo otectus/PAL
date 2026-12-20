@@ -20,14 +20,16 @@ import dev.otectus.pal.mobile.data.PALRepository
 import dev.otectus.pal.mobile.protocol.Citations
 import dev.otectus.pal.mobile.protocol.Message
 import dev.otectus.pal.mobile.protocol.isConversationMessage
+import dev.otectus.pal.mobile.protocol.isAutomaticContinuation
 import dev.otectus.pal.mobile.protocol.isDelegationUpdate
 import dev.otectus.pal.mobile.protocol.isDesktopOnlyResult
 import kotlinx.coroutines.launch
 
-private enum class MessageTone { Assistant, User, Delegation, Queued, Cancelled }
+private enum class MessageTone { Assistant, User, Delegation, Continuation, Queued, Cancelled }
 
 private fun Message.tone(): MessageTone = when {
     isDelegationUpdate() -> MessageTone.Delegation
+    isAutomaticContinuation() -> MessageTone.Continuation
     kind == "queued" -> MessageTone.Queued
     kind == "queue-cancelled" -> MessageTone.Cancelled
     role == "user" -> MessageTone.User
@@ -57,6 +59,7 @@ internal fun MessageBubble(repository: PALRepository, state: MobileState, messag
         MessageTone.Assistant -> state.assistantName
         MessageTone.User -> stringResource(R.string.your_message)
         MessageTone.Delegation -> stringResource(R.string.delegation_update)
+        MessageTone.Continuation -> stringResource(R.string.usage_limit_continuation)
         MessageTone.Queued -> stringResource(R.string.transcript_queued_message)
         MessageTone.Cancelled -> stringResource(R.string.transcript_cancelled_message)
     }
@@ -123,7 +126,7 @@ internal fun MessageBubble(repository: PALRepository, state: MobileState, messag
                     else -> MaterialTheme.colorScheme.onSecondaryContainer
                 },
                 shape = PALShape.userMessage,
-                border = if (tone == MessageTone.Delegation) BorderStroke(PALLayout.hairline, MaterialTheme.colorScheme.outlineVariant) else null,
+                border = if (tone == MessageTone.Delegation || tone == MessageTone.Continuation) BorderStroke(PALLayout.hairline, MaterialTheme.colorScheme.outlineVariant) else null,
                 modifier = Modifier.fillMaxWidth(0.9f),
             ) {
                 Column(Modifier.padding(start = PALLayout.gutter, end = PALLayout.small, top = PALLayout.tight, bottom = PALLayout.gutter),

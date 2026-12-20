@@ -9,7 +9,7 @@ import { remoteError } from '../execution.ts';
 /** Named, scoped parity operations; no generic Core RPC or graph method forwarding. */
 export class Parity {
   router:Router;
-  history=new Map<string,{deviceId:string;projectId:string;provider:'codex'|'claude';nativeId:string;title:string;expiresAt:number}>();
+  history=new Map<string,{deviceId:string;projectId:string;provider:'codex'|'claude'|'antigravity';nativeId:string;title:string;expiresAt:number}>();
   constructor(router:Router){this.router=router;}
   handoff(device:Device,id:string) {
     const r=this.router,session=r.session(device,id);
@@ -28,7 +28,8 @@ export class Parity {
       return r.dispatch(device,'sessions.create',{...p,handoffDraft:p.draft});
     }
     if(method==='sessions.history') {
-      r.require(device,'providers.execute');r.require(device,'chat.read');const project=r.project(device,p.projectId),provider:'codex'|'claude'=p.provider;
+      r.require(device,'providers.execute');r.require(device,'chat.read');const project=r.project(device,p.projectId),provider:'codex'|'claude'|'antigravity'=p.provider;
+      if(!r.owner(device)&&provider==='antigravity')throw remoteError('SCOPE_DENIED','AntiGravity history import requires full access on this phone.');
       // Scoped clients require restricted Claude. A negotiated owner imports under desktop policy.
       if(!r.owner(device)&&provider==='claude'&&r.core.capabilities.claude?.remoteRestricted!==true)throw remoteError('PROVIDER_POLICY_UNSAFE','This Claude Code version cannot enforce PAL restricted mode. Update Claude Code on the desktop.');
       const controller=new AbortController(),executionId=randomUUID(),check=()=>{r.current(device);controller.signal.throwIfAborted();if(r.core.settings.paused)throw remoteError('POLICY_PAUSED','Native provider access is paused.');};check();
@@ -49,7 +50,7 @@ export class Parity {
       r.require(device,'providers.execute');r.require(device,'chat.write');const ticket=this.history.get(p.historyId);
       if(!ticket||ticket.deviceId!==device.id||ticket.expiresAt<Date.now())throw remoteError('REVISION_CONFLICT','Refresh the desktop history before importing.');
       const project=r.project(device,ticket.projectId);
-      const check=()=>{r.current(device);if(r.core.settings.paused)throw remoteError('POLICY_PAUSED','Native provider access is paused.');if(!r.owner(device)&&ticket.provider==='claude'&&r.core.capabilities.claude?.remoteRestricted!==true)throw remoteError('PROVIDER_POLICY_UNSAFE','This Claude Code version cannot enforce PAL restricted mode. Update Claude Code on the desktop.');};check();
+      const check=()=>{r.current(device);if(r.core.settings.paused)throw remoteError('POLICY_PAUSED','Native provider access is paused.');if(!r.owner(device)&&ticket.provider==='antigravity')throw remoteError('SCOPE_DENIED','AntiGravity history import requires full access on this phone.');if(!r.owner(device)&&ticket.provider==='claude'&&r.core.capabilities.claude?.remoteRestricted!==true)throw remoteError('PROVIDER_POLICY_UNSAFE','This Claude Code version cannot enforce PAL restricted mode. Update Claude Code on the desktop.');};check();
       this.history.delete(p.historyId); // Single-use ownership claim before the first asynchronous boundary.
       const session=await r.core.create({provider:ticket.provider,nativeId:ticket.nativeId,cwd:project.path,title:ticket.title,trusted:true,handoffConfirmed:p.externalWriterStopped},check,{remote:r.execution(device,project),effectivePolicy:r.owner(device)?'desktop':ticket.provider==='claude'?'restricted':'unknown'});
       return r.sessionDto(device,session);

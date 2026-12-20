@@ -43,7 +43,7 @@ export type Collection = {
   rerank?: boolean;
   files: CollectionFile[]; lastIndexed: number; ingestionGeneration?: string;
 };
-type Bindings = { generation?: string; global: string[]; projects: Record<string, string[]>; sessions: Record<string, string[]> };
+type Bindings = { generation?: string; global: string[]; projects: Record<string, string[]>; sessions: Record<string, string[]>; prefixes?: Record<string, string[]> };
 type IngestionFile = { path: string; generation: string; documentSource: string; sha256: string; chunks: number; accepted: string[] };
 type Ingestion = {
   id: string; collectionId: string; scopeId: string; baseRevision: string; created: number;
@@ -74,7 +74,19 @@ const documentBytes = 25 * 1024 * 1024;
 const markdownTypes = new Set(['.md', '.markdown', '.mdx']);
 /** Revision of the notes-vault privacy rules a Markdown file was last checked under. */
 const privacyRules = 1;
-const skippedFolders = new Set(['node_modules', 'build', 'dist', 'target', 'venv', '__pycache__', 'vendor']);
+const skippedFolders = new Set(['node_modules', 'build', 'dist', 'target', 'venv', '__pycache__', 'vendor', 'run', 'runs', 'run-client', 'run-server', 'run-data', 'out']);
+const normPrefix = (p: string) => p.length > 1 ? p.replace(/[\\/]+$/, '') : p;
+const prefixIds = (cwd: string, prefixes?: Record<string, string[]>) => {
+  if (!prefixes) return [];
+  const target = normPrefix(cwd);
+  let best = '', bestLen = -1;
+  for (const raw of Object.keys(prefixes)) {
+    const pre = normPrefix(raw);
+    const matches = target === pre || (pre === '/' ? target.startsWith('/') : target.startsWith(pre + '/') || target.startsWith(pre + '\\'));
+    if (matches && pre.length >= bestLen) { best = raw; bestLen = pre.length; }
+  }
+  return best ? (prefixes[best] || []) : [];
+};
 const groundingText: Record<Grounding, string> = {
   strict: 'Answer only from these excerpts. If they do not contain the answer, say so plainly instead of answering from general knowledge. Cite the file for every claim taken from them.',
   balanced: 'Prefer these excerpts and cite the file for claims taken from them. You may add general knowledge when you label it as such.',
@@ -227,9 +239,9 @@ export class KnowledgeCollections {
     try { await this.reconciling; } finally { this.reconciling = undefined; }
   }
 
-  /** Collections a conversation uses: everywhere, its project, and its own bindings. */
+  /** Collections a conversation uses: everywhere, matching directory prefix, its project, and its own bindings. */
   bound(session: Session) {
-    const bindings = this.bindings(), ids = [...new Set([...bindings.global, ...(bindings.projects[session.cwd] || []), ...(bindings.sessions[session.id] || [])])];
+    const bindings = this.bindings(), ids = [...new Set([...bindings.global, ...prefixIds(session.cwd, bindings.prefixes), ...(bindings.projects[session.cwd] || []), ...(bindings.sessions[session.id] || [])])];
     return this.all().filter(collection => ids.includes(collection.id));
   }
   /** Current-authority check for a packet immediately before provider dispatch. */
@@ -259,7 +271,7 @@ export class KnowledgeCollections {
       errors: collection.files.filter(file => file.error && !file.private).map(file => ({ path: file.path, error: file.error })).slice(0, 20),
       private: collection.files.filter(file => file.private).length,
       stale: await this.stale(collection),
-      ...(session ? { bound: { global: bindings.global.includes(collection.id), project: (bindings.projects[session.cwd] || []).includes(collection.id), session: (bindings.sessions[session.id] || []).includes(collection.id) } } : {}),
+      ...(session ? { bound: { global: bindings.global.includes(collection.id), prefix: prefixIds(session.cwd, bindings.prefixes).includes(collection.id), project: (bindings.projects[session.cwd] || []).includes(collection.id), session: (bindings.sessions[session.id] || []).includes(collection.id) } } : {}),
     }))) };
   }
   /** Files whose size or modification time changed, or that are gone, since they were indexed. */
@@ -421,17 +433,41 @@ export class KnowledgeCollections {
     });
   }
   async bind(input: unknown) {
-    const p = strictKeys(input, ['id', 'target', 'sessionId', 'bound']), collection = this.find(p.id), bindings = this.bindings();
+    const p = strictKeys(input, ['id', 'target', 'sessionId', 'path', 'bound', 'clear']), bindings = this.bindings();
+    const toggle = (list: string[] = [], collectionId: string, bound: boolean) => bound ? [...new Set([...list, collectionId])] : list.filter(id => id !== collectionId);
+    if (p.target === 'prefix') {
+      if (typeof p.path !== 'string' || !p.path.trim()) throw new Error('Choose a directory path for prefix binding');
+      const prefix = normPrefix(p.path.trim());
+      if (p.clear === true) {
+        if (bindings.prefixes) delete bindings.prefixes[prefix];
+        this.saveBindings(bindings);
+        return bindings;
+      }
+      if (p.id === null && p.bound === false) {
+        bindings.prefixes ||= {};
+        bindings.prefixes[prefix] = [];
+        this.saveBindings(bindings);
+        return bindings;
+      }
+      const collection = this.find(p.id);
+      this.available(collection);
+      if (typeof p.bound !== 'boolean') throw new Error('Choose whether to use the collection');
+      bindings.prefixes ||= {};
+      bindings.prefixes[prefix] = toggle(bindings.prefixes[prefix], collection.id, p.bound);
+      this.saveBindings(bindings);
+      return bindings;
+    }
+    if (p.path !== undefined || p.clear !== undefined) throw new Error('Invalid collection request');
+    const collection = this.find(p.id);
     this.available(collection);
     if (typeof p.bound !== 'boolean') throw new Error('Choose whether to use the collection');
-    const toggle = (list: string[] = []) => p.bound ? [...new Set([...list, collection.id])] : list.filter(id => id !== collection.id);
-    if (p.target === 'global') bindings.global = toggle(bindings.global);
+    if (p.target === 'global') bindings.global = toggle(bindings.global, collection.id, p.bound);
     else if (p.target === 'project' || p.target === 'session') {
       const session = this.core.store.session(p.sessionId);
       if (session.temporary && p.bound) throw new Error('Temporary conversations do not use collections');
-      if (p.target === 'project') bindings.projects[session.cwd] = toggle(bindings.projects[session.cwd]);
-      else bindings.sessions[session.id] = toggle(bindings.sessions[session.id]);
-    } else throw new Error('Use the collection everywhere, in a project, or in one conversation');
+      if (p.target === 'project') bindings.projects[session.cwd] = toggle(bindings.projects[session.cwd], collection.id, p.bound);
+      else bindings.sessions[session.id] = toggle(bindings.sessions[session.id], collection.id, p.bound);
+    } else throw new Error('Use the collection everywhere, in a directory prefix, in a project, or in one conversation');
     this.saveBindings(bindings);
     return bindings;
   }
@@ -461,6 +497,7 @@ export class KnowledgeCollections {
     bindings.global = bindings.global.filter(id => id !== collection.id);
     for (const key of Object.keys(bindings.projects)) bindings.projects[key] = bindings.projects[key].filter(id => id !== collection.id);
     for (const key of Object.keys(bindings.sessions)) bindings.sessions[key] = bindings.sessions[key].filter(id => id !== collection.id);
+    if (bindings.prefixes) for (const key of Object.keys(bindings.prefixes)) bindings.prefixes[key] = bindings.prefixes[key].filter(id => id !== collection.id);
     this.saveBindings(bindings); this.deleting.delete(collection.id);
     return { deleted: collection.id, erasure };
   }
@@ -650,7 +687,7 @@ export class KnowledgeCollections {
    * The excerpts a turn receives from its bound collections, within its token budget. Cloud-hosted
    * models see only collections that allow it. Returns the delimited packet and what was kept or left out.
    */
-  async context(session: Session, text: string, budget: number, route: ModelRoute, signal: AbortSignal, only?: string[]): Promise<CollectionContext> {
+  async context(session: Session, text: string, budget: number, route: ModelRoute, signal: AbortSignal, only?: string[], options: { skipWeakOnly?: boolean } = {}): Promise<CollectionContext> {
     await this.reconcile(); signal.throwIfAborted();
     // A composer reference narrows retrieval to the collections the user picked.
     const bound = this.bound(session).filter(collection => !only || only.includes(collection.id)).slice(0, collectionLimits.perTurnCollections);
@@ -673,9 +710,11 @@ export class KnowledgeCollections {
         continue;
       }
       const chosen = selectExcerpts(await this.rerank(current, text, found.candidates, signal), text, share, { max: 8 });
-      detail.dropped += found.trimmed + chosen.dropped; duplicates += chosen.duplicates;
-      items.push(...chosen.excerpts);
-      if (chosen.excerpts.length) modes.add(collection.grounding);
+      const keptExcerpts = options.skipWeakOnly ? chosen.excerpts.filter(item => !item.weak) : chosen.excerpts;
+      const droppedWeak = chosen.excerpts.length - keptExcerpts.length;
+      detail.dropped += found.trimmed + chosen.dropped + droppedWeak; duplicates += chosen.duplicates;
+      items.push(...keptExcerpts);
+      if (keptExcerpts.length) modes.add(collection.grounding);
     }
     signal.throwIfAborted();
     detail.kept = items.length; detail.sources = [...new Set(items.map(item => item.source))].slice(0, 24);

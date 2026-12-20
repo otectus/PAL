@@ -142,6 +142,10 @@ export class MobileGateway {
         if(['complete','error','interrupted'].includes(notice?.kind)&&typeof notice.sessionId==='string') {
           const session=this.router.session(device,notice.sessionId);
           this.event(peer,'notice',{kind:notice.kind,sessionId:session.id,title:String(session.title||'').slice(0,100)});
+        } else if(notice?.kind==='quota'&&typeof notice.sessionId==='string') {
+          // A task paused at its provider's usage limit, and when PAL continues it (UTC ms; the phone shows its own zone).
+          const session=this.router.session(device,notice.sessionId);
+          this.event(peer,'notice',{kind:'quota',sessionId:session.id,title:String(session.title||'').slice(0,100),provider:session.provider,dueAt:Number(notice.dueAt)||0,estimated:notice.estimated===true});
         } else if(notice?.kind==='timer'&&typeof notice.remoteProjectId==='string') {
           const project=this.router.projects(device).find(p=>p.id===notice.remoteProjectId);
           if(!project||!device.caps.includes('desktop.control')||!device.categories.includes('timers'))continue;
@@ -159,7 +163,7 @@ export class MobileGateway {
     for(const device of this.registry.devices()) {
       if(!device.wake?.approved||device.replacementPending||!this.registry.live(device.id)||this.wake.connected(device.id))continue;
       try {
-        if(['approval','complete','error','interrupted'].includes(notice?.kind)&&typeof notice.sessionId==='string') {
+        if(['approval','complete','error','interrupted','quota'].includes(notice?.kind)&&typeof notice.sessionId==='string') {
           if(notice.kind==='approval'&&!device.caps.includes('approvals.answer'))continue;
           this.router.session(device,notice.sessionId);
         } else if(notice?.kind==='timer'&&typeof notice.remoteProjectId==='string') {

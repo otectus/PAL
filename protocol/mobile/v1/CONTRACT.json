@@ -776,9 +776,9 @@
     "sessions.history": {
       "params": {
         "projectId": "uuid",
-        "provider": "optional 'codex' (default) | 'claude' (feature history.claude; Claude needs restricted mode)"
+        "provider": "optional 'codex' (default) | 'claude' (feature history.claude; Claude needs restricted mode) | 'antigravity' (full-access owner phones)"
       },
-      "result": "sanitized stopped Codex threads or Claude Code conversations in the project, as single-use tickets {id,title,provider,projectId}; no raw native IDs"
+      "result": "sanitized stopped Codex threads, Claude Code conversations, or AntiGravity ACP sessions in the project, as single-use tickets {id,title,provider,projectId}; no raw native IDs"
     },
     "sessions.import": {
       "params": {
@@ -4710,7 +4710,8 @@
       "capabilities": "owner connections: the Workbench families in use",
       "effectivePolicy": "owner connections: restricted | desktop | unknown | null",
       "timeZone": "this conversation's own zone, or null (feature time.context.v1)",
-      "task": "optional null or {id, text}: the project task this conversation works on (owner phones)"
+      "task": "optional null or {id, text}: the project task this conversation works on (owner phones)",
+      "quotaWait": "null, or {id, provider, window: five_hour|seven_day|seven_day_opus|seven_day_sonnet|weekly|other|unknown, rejectedAt, resetAt, dueAt, estimated, state: waiting|resuming|checking, attempts} while the provider's usage limit pauses the task; times are UTC milliseconds that the phone shows in its own zone. sessions.stop cancels the automatic continuation; a sent message replaces it"
     },
     "message": {
       "id": "opaque",
@@ -4774,7 +4775,7 @@
     "device.revoked",
     "remote.disabled",
     "attachment.progress (data is upload DTO; cursor is opaque like other events)",
-    "notice (data {kind:'complete'|'error'|'interrupted', sessionId, title} for in-scope sessions, or {kind:'timer', projectId, timerId, label} for timers set from this device's projects; text is generic and never carries provider error detail)",
+    "notice (data {kind:'complete'|'error'|'interrupted', sessionId, title} for in-scope sessions, {kind:'quota', sessionId, title, provider, dueAt, estimated} when a provider's usage limit pauses an in-scope task until dueAt (UTC milliseconds), or {kind:'timer', projectId, timerId, label} for timers set from this device's projects; text is generic and never carries provider error detail; a client ignores a kind it does not know)",
     "capture.updated (data is the capture DTO of a capture this phone started)",
     "terminal.screen (data: {id, base, rev, full, rows, cols, cursor, alt, lines|changed}; a base that is not the client's revision means attach again)",
     "terminal.scroll (data: {id, count, dropped, last})",

@@ -156,6 +156,10 @@ export class Memory {
   historyPolicy?: any; policyChanged: (policy: any) => void = () => {};
   /** How long a turn waits for memory before it goes ahead without recalled context. */
   recallDeadlineMs = 8000;
+  private refreshTimer?: NodeJS.Timeout;
+  private refreshInFlight?: Promise<void>;
+  private refreshQueued = false;
+  private closed = false;
   constructor(store: Store, settings: () => Settings, notify: () => void = () => {}) {
     this.store = store; this.settings = settings; this.notify = notify;
     if(!store.get('transcriptEpoch',''))store.set('transcriptEpoch',randomUUID());
@@ -168,6 +172,7 @@ export class Memory {
       }
       if (event.type === 'workspace_observation') { this.observed(event.observation, event.current); return; }
       if (event.type === 'workspace_policy') { this.historyPolicy = event; this.policyChanged(event); return; }
+      if (event.type === 'projection_progress') { this.scheduleRefresh(); return; }
       if (event.type === 'worker_restarted') {
         this.setStatus('degraded', 'Memory stopped a request that ran too long and restarted. Replies continue meanwhile.');
         // An erasure whose canonical deletion the stopped worker never ran is finished by the new one.
@@ -177,6 +182,25 @@ export class Memory {
       this.notify();
     });
     this.ready = this.initialize(); this.ready.catch(error => this.setStatus('degraded', error.message));
+  }
+  /** Coalesces bursts of background projection events so status.pending stays current without hammering health. */
+  private scheduleRefresh() {
+    if (this.closed) return;
+    this.refreshQueued = true;
+    if (this.refreshTimer || this.refreshInFlight) return;
+    this.refreshTimer = setTimeout(() => {
+      this.refreshTimer = undefined;
+      if (this.closed || !this.refreshQueued) return;
+      this.refreshQueued = false;
+      this.refreshInFlight = this.ready
+        .then(() => (this.closed ? undefined : this.refresh().then(() => undefined)))
+        .catch(() => {})
+        .finally(() => {
+          this.refreshInFlight = undefined;
+          if (this.refreshQueued && !this.closed) this.scheduleRefresh();
+        });
+    }, 500);
+    this.refreshTimer.unref();
   }
   /**
    * Finishes erasures whose canonical deletion did not complete: erase() scrubbed the managed copies
@@ -624,5 +648,13 @@ export class Memory {
       : await this.service.call(operation, { scope_id, id: p.id, expected_revision: p.expected_revision, claim, witness }, signal);
     await this.refreshAfterCommit(); return result;
   }
-  async close() { await this.ready.catch(() => {}); this.controller.abort(new Error('Memory closed')); await this.service.close(); }
+  async close() {
+    this.closed = true;
+    this.refreshQueued = false;
+    if (this.refreshTimer) { clearTimeout(this.refreshTimer); this.refreshTimer = undefined; }
+    await this.ready.catch(() => {});
+    await this.refreshInFlight?.catch(() => {});
+    this.controller.abort(new Error('Memory closed'));
+    await this.service.close();
+  }
 }
