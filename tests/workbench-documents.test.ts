@@ -81,3 +81,30 @@ test('an export into a workspace folder is a reviewed change that never overwrit
   await assert.rejects(f.core.rpc('artifacts.export', { sessionId: session.id, artifactId: imported.artifactId, versionId: imported.versionId, rootId: root.id, path: 'out/chart.png' }), /already exists/);
   void until;
 });
+
+test('T24 (PAL-033) extractOptions lives in artifacts/extract.ts, re-exports identically from workbench.ts, and workspace/tools.ts has no runtime cycle back to workbench', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const extractMod = await import('../broker/artifacts/extract.ts');
+  const workbenchMod = await import('../broker/workbench.ts');
+  assert.strictEqual(workbenchMod.extractOptions, extractMod.extractOptions, 're-exported binding is identical');
+
+  const toolsSource = await readFile(new URL('../broker/workspace/tools.ts', import.meta.url), 'utf8');
+  // Must keep only type-only Workbench import and zero runtime value imports resolving to workbench.ts.
+  assert.match(toolsSource, /import\s+type\s+\{[^}]*Workbench[^}]*\}\s+from\s+['"]\.\.\/workbench\.ts['"]/);
+  const runtimeWorkbenchImports = toolsSource.match(/^\s*import\s+(?!type\b)[^;]+from\s+['"]\.\.\/workbench\.ts['"]/gm);
+  assert.equal(runtimeWorkbenchImports, null, 'workspace/tools.ts must have no runtime import of workbench.ts');
+
+  for (const fn of [extractMod.extractOptions, workbenchMod.extractOptions]) {
+    assert.deepEqual(fn(undefined), {});
+    assert.deepEqual(fn(null), {});
+    assert.deepEqual(fn({ fromPage: 1, toPage: 5, delimiter: ';', includeHidden: true }), { fromPage: 1, toPage: 5, delimiter: ';', includeHidden: true });
+    for (const delimiter of [',', '\t', ';', '|']) assert.deepEqual(fn({ delimiter }), { delimiter });
+    assert.deepEqual(fn({ includeHidden: false }), { includeHidden: false });
+    assert.throws(() => fn({ fromPage: 0 }), /Pages are numbered from 1/);
+    assert.throws(() => fn({ toPage: 1.5 }), /Pages are numbered from 1/);
+    assert.throws(() => fn({ delimiter: ':' }), /delimiter/);
+    assert.throws(() => fn({ includeHidden: 'yes' }), /hidden-sheet/);
+    assert.throws(() => fn({ unknownKey: 1 }), /Invalid extraction options/);
+    assert.throws(() => fn('bad'), /Invalid extraction options/);
+  }
+});

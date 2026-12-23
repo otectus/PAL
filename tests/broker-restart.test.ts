@@ -133,3 +133,107 @@ test('W04 a socket left by a killed broker is replaced; a non-socket file at the
   assert.notEqual(await exited(refused),0,'an unexpected file at the socket path is not replaced');
   assert.equal(await readFile(join(runtime,'broker.sock'),'utf8'),'not a socket');
 });
+
+test('PAL-029 bind refusal exits nonzero cleanly without deleting another process socket or leaving unhandled rejections',{timeout:30000},async t=>{
+  const {directory,state,runtime,launch,exited,output}=await fixture(t);
+  await mkdir(runtime,{recursive:true,mode:0o700});
+  const foreignPath=join(runtime,'broker.sock');
+  const preload=join(directory,'refuse-bind.cjs');
+  await writeFile(preload,`
+    const net = require('node:net');
+    const fs = require('node:fs');
+    const origListen = net.Server.prototype.listen;
+    net.Server.prototype.listen = function(target, ...rest) {
+      if (typeof target === 'string' && target.endsWith('broker.sock')) {
+        // Place another process's socket right before bind fails to prove failed bind never unlinks it.
+        fs.writeFileSync(${JSON.stringify(foreignPath)}, 'foreign-socket-sentinel');
+        process.nextTick(() => this.emit('error', Object.assign(new Error('fixture bind refused'), { code: 'EACCES' })));
+        return this;
+      }
+      return origListen.call(this, target, ...rest);
+    };
+  `);
+  const broker=launch(false,{NODE_OPTIONS:'--require='+preload});
+  assert.equal(await exited(broker),1);
+  assert.doesNotMatch(output.text,/UnhandledPromiseRejection|unhandled rejection/i);
+  assert.match(output.text,/PAL local broker startup failed: fixture bind refused/);
+  assert.equal(await readFile(foreignPath,'utf8'),'foreign-socket-sentinel','failed bind must never delete unowned socket path');
+  const shutdownRecord=JSON.parse(await readFile(join(state,'last-shutdown.json'),'utf8'));
+  assert.equal(shutdownRecord.confirmed,true);
+});
+
+test('PAL-029 unwritable PID target triggers one ordered shutdown, removes bound socket and exits nonzero',{timeout:30000},async t=>{
+  const {state,runtime,launch,exited,output}=await fixture(t);
+  await mkdir(join(runtime,'broker.pid'),{recursive:true,mode:0o700});
+  const broker=launch();
+  assert.equal(await exited(broker),1);
+  assert.doesNotMatch(output.text,/UnhandledPromiseRejection|unhandled rejection/i);
+  assert.match(output.text,/PAL local broker startup failed/);
+  assert.equal(await exists(join(runtime,'broker.sock')),false,'bound socket must be cleaned up when PID creation fails');
+  assert.equal(await exists(join(runtime,'broker.pid')),true,'unowned PID directory must remain untouched');
+  const shutdownRecord=JSON.parse(await readFile(join(state,'last-shutdown.json'),'utf8'));
+  assert.equal(shutdownRecord.confirmed,true);
+});
+
+test('PAL-029 termination during startup performs one clean shutdown with no leftover socket or PID',{timeout:30000},async t=>{
+  const {directory,state,runtime,launch,exited,output}=await fixture(t);
+  const marker=join(directory,'chmod-entered');
+  const preload=join(directory,'slow-chmod.cjs');
+  await writeFile(preload,`
+    const fsp = require('node:fs/promises');
+    const fs = require('node:fs');
+    const origChmod = fsp.chmod;
+    fsp.chmod = async function(target, mode) {
+      if (typeof target === 'string' && target.endsWith('broker.sock')) {
+        fs.writeFileSync(${JSON.stringify(marker)}, 'in-chmod');
+        await new Promise(resolve => setTimeout(resolve, 600));
+      }
+      return origChmod.call(this, target, mode);
+    };
+  `);
+  const broker=launch(false,{NODE_OPTIONS:'--require='+preload});
+  await until(()=>exists(marker));
+  process.kill(broker.pid!,'SIGTERM');
+  assert.equal(await exited(broker),0);
+  assert.doesNotMatch(output.text,/UnhandledPromiseRejection|unhandled rejection/i);
+  assert.equal(await exists(join(runtime,'broker.sock')),false);
+  assert.equal(await exists(join(runtime,'broker.pid')),false);
+  const shutdownRecord=JSON.parse(await readFile(join(state,'last-shutdown.json'),'utf8'));
+  assert.equal(shutdownRecord.confirmed,true);
+});
+
+test('PAL-029 rejected optional provider discovery logs sanitized error and preserves healthy local ping',{timeout:30000},async t=>{
+  const {directory,launch,exited,output}=await fixture(t);
+  const preload=join(directory,'reject-detect.mjs');
+  await writeFile(preload,`
+    import { Core } from ${JSON.stringify(resolve('broker/core.ts'))};
+    Core.prototype.detect = async function() {
+      throw new Error('fixture discovery failed\\nmultiline detail');
+    };
+  `);
+  const broker=launch(false,{NODE_OPTIONS:'--import='+preload});
+  await until(async()=>{try{await request('ping',{},500);return true;}catch{return false;}});
+  await new Promise(r=>setTimeout(r,200));
+  assert.deepEqual(await request('ping',{},2000),{});
+  assert.match(output.text,/PAL provider discovery failed: fixture discovery failed multiline detail/);
+  assert.doesNotMatch(output.text,/UnhandledPromiseRejection|unhandled rejection/i);
+  process.kill(broker.pid!,'SIGTERM');
+  assert.equal(await exited(broker),0);
+});
+
+test('PAL-029 shutdown verifies socket inode and PID ownership before unlinking',{timeout:30000},async t=>{
+  const {runtime,launch,exited}=await fixture(t);
+  const broker=launch();
+  await until(async()=>{try{await request('ping',{},500);return true;}catch{return false;}});
+  const sockPath=join(runtime,'broker.sock'), pidPath=join(runtime,'broker.pid');
+  // Replace socket with a distinct socket file and overwrite PID with a different PID.
+  await rm(sockPath,{force:true});
+  const replacement=spawn(process.execPath,['-e',`const s=require('node:net').createServer().listen(${JSON.stringify(sockPath)},()=>process.stdout.write('ok')); setInterval(()=>{},1000);`],{stdio:['ignore','pipe','ignore']});
+  t.after(()=>{ try{replacement.kill('SIGKILL');}catch{} });
+  await new Promise(r=>replacement.stdout!.once('data',r));
+  await writeFile(pidPath,'999999',{mode:0o600});
+  process.kill(broker.pid!,'SIGTERM');
+  assert.equal(await exited(broker),0);
+  assert.equal(await exists(sockPath),true,'shutdown must not delete a socket with a different inode');
+  assert.equal((await readFile(pidPath,'utf8')).trim(),'999999','shutdown must not delete a PID file belonging to another process');
+});

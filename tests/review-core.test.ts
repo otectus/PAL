@@ -426,3 +426,70 @@ test('F-046 history discovery uses the configured Codex executable', async t => 
   const history = await core.history('codex');
   assert.deepEqual(history.map((h: any) => [h.nativeId, h.title]), [['fixture-history-thread', 'Fixture history']]);
 });
+
+test('T19 (PAL-025/PAL-026) messagePage enforces exact serialized byte budget on every row and messageChunk enforces decimal revision consistency', async t => {
+  const dir = await directory(t);
+  const core = new Core(new Store(dir), () => ({ async send() {}, async interrupt() {}, async close() {} }));
+  t.after(() => core.close());
+  const session = await core.create({ provider: 'codex', cwd: dir, trusted: true });
+
+  // 1) 64 KiB page budget enforced strictly on the VERY FIRST row too, including emoji surrogates and JSON escapes!
+  const emojiChunk = '🚀"\\\n'.repeat(30_000); // > 200 KiB raw UTF-8 + JSON escapes
+  core.store.message({ id: 'm-empty', sessionId: session.id, role: 'user', text: '', time: 1 });
+  core.store.message({ id: 'm-emoji-1', sessionId: session.id, role: 'assistant', text: emojiChunk, time: 2 });
+  core.store.message({ id: 'm-emoji-2', sessionId: session.id, role: 'assistant', text: emojiChunk + 'TAIL', time: 3 });
+
+  const seen: string[] = [];
+  let before: number | null = null;
+  for (let i = 0; i < 20; i++) {
+    const page: any = await core.rpc('session.messages', before === null ? { id: session.id, maxBytes: 64 * 1024 } : { id: session.id, before, maxBytes: 64 * 1024 });
+    const serializedBytes = Buffer.byteLength(JSON.stringify(page), 'utf8');
+    assert.ok(serializedBytes <= 64 * 1024, `serialized page body ${serializedBytes} must be <= 65536`);
+    for (const msg of page.messages) {
+      assert.ok(!seen.includes(msg.id), `duplicate row ${msg.id}`);
+      seen.push(msg.id);
+      // Verify no lone surrogate at truncation boundary.
+      assert.equal(msg.text.isWellFormed(), true, 'no split UTF-16 surrogate pair');
+    }
+    if (!page.hasMore) break;
+    before = page.before;
+  }
+  assert.deepEqual(seen.sort(), ['m-emoji-1', 'm-emoji-2', 'm-empty']);
+
+  // 2) Metadata alone exceeding budget returns a clear error instead of blowing past the cap.
+  const hugeMetaSession = await core.create({ provider: 'codex', cwd: dir, trusted: true });
+  core.store.message({
+    id: 'm-huge-meta', sessionId: hugeMetaSession.id, role: 'assistant', text: 'short', time: 1,
+    data: { blob: 'z'.repeat(80 * 1024) },
+  } as any);
+  await assert.rejects(
+    core.rpc('session.messages', { id: hugeMetaSession.id, maxBytes: 64 * 1024 }),
+    /exceeds the transcript byte budget/,
+  );
+
+  // 3) messageChunk returns decimal revision (defaulting legacy missing revision to '0'), enforces expectedRevision, and rejects past-end offsets.
+  core.store.db.prepare('INSERT INTO messages(id, session_id, data) VALUES (?, ?, ?)').run(
+    'm-legacy-rev', session.id, JSON.stringify({ id: 'm-legacy-rev', sessionId: session.id, role: 'assistant', text: 'legacy body', time: 4 }),
+  );
+  const legacyChunk: any = await core.rpc('session.messageText', { id: session.id, messageId: 'm-legacy-rev', offset: 0 });
+  assert.equal(legacyChunk.revision, '0');
+  assert.equal(legacyChunk.text, 'legacy body');
+  assert.equal(legacyChunk.next, null);
+  await assert.rejects(core.rpc('session.messageText', { id: session.id, messageId: 'm-legacy-rev', offset: 999 }), /past the end/);
+
+  // Multi-chunk revision match & REVISION_CONFLICT on mid-copy edit.
+  const longText = 'A'.repeat(300_000) + 'B'.repeat(50_000);
+  core.store.message({ id: 'm-rev-copy', sessionId: session.id, role: 'assistant', text: longText, time: 5 });
+  const c1: any = await core.rpc('session.messageText', { id: session.id, messageId: 'm-rev-copy', offset: 0 });
+  assert.equal(c1.revision, '1');
+  assert.ok(typeof c1.next === 'number' && c1.next > 0);
+  const c2Ok: any = await core.rpc('session.messageText', { id: session.id, messageId: 'm-rev-copy', offset: c1.next, expectedRevision: '1' });
+  assert.equal(c2Ok.revision, '1');
+  assert.equal(c1.text + c2Ok.text, longText);
+  // Update message -> revision advances to '2'; reading with expectedRevision '1' throws REVISION_CONFLICT!
+  core.store.message({ id: 'm-rev-copy', sessionId: session.id, role: 'assistant', text: 'mutated', time: 5 });
+  await assert.rejects(
+    core.rpc('session.messageText', { id: session.id, messageId: 'm-rev-copy', offset: c1.next, expectedRevision: '1' }),
+    (err: any) => err?.code === 'REVISION_CONFLICT',
+  );
+});

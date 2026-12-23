@@ -46,4 +46,13 @@ class CommandOutcomesTest {
         assertTrue(blocker.contains("Settings"))
         assertNull(ReplacementPolicy.blocker(MobileState()))
     }
+
+    @Test fun sendCleanupEvidenceDistinguishesZeroImagesFromLegacyMissingEvidence() {
+        val legacy = command("legacy", "sessions.send")
+        assertFalse(CommandOutcomes.hasSendCleanupEvidence(legacy))
+        val textOnly = legacy.copy(expectedDraftRevision = "1", submittedTextHash = "hash", submittedAttachments = emptyList())
+        assertTrue(CommandOutcomes.hasSendCleanupEvidence(textOnly))
+        val withImage = textOnly.copy(submittedAttachments = listOf(SubmittedAttachmentRef("loc", "rem")))
+        assertTrue(CommandOutcomes.hasSendCleanupEvidence(withImage))
+    }
 }

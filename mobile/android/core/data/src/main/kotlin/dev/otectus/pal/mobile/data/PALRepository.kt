@@ -64,11 +64,14 @@ data class MobileState(
     val monitoring: Boolean = false,
     val cacheEpoch: String? = null,
     val messagesBefore: Map<String, String> = emptyMap(),
+    val historyBoundaries: Map<String, HistoryBoundary> = emptyMap(),
     val scrollPositions: Map<String, SessionScrollPosition> = emptyMap(),
     /** Where each conversation's Activity continues (activity.page); absent when it is all loaded. */
     val activityBefore: Map<String, String> = emptyMap(),
     /** In-scope conversations the snapshot named that this phone has not loaded yet. */
     val sessionsNotLoaded: Int = 0,
+    /** Set when catalog pagination stopped due to no progress or repeating offset. */
+    val catalogLoadStalled: Boolean = false,
     /** The desktop search being shown, with every match it named. */
     val search: SessionSearch? = null,
     val erasures: List<ErasureReceipt> = emptyList(),
@@ -76,6 +79,10 @@ data class MobileState(
     val desktopBuild: DesktopBuildSeen? = null,
     /** Optional wake-ups through a push app the person chose; null while they are off. */
     val wake: WakeState? = null,
+    /** Set when a legacy send command without durable cleanup proof was confirmed after restart. */
+    val legacySendCleanupReview: Boolean = false,
+    /** Set when protected offline data alone exceeds the 20 MiB encrypted storage limit. */
+    val cacheCapacityExceeded: Boolean = false,
 ) {
     fun supports(operation: String) = (connection as? ConnectionState.Online)?.operations?.contains(operation) == true
     fun has(feature: String) = (connection as? ConnectionState.Online)?.features?.contains(feature) == true
@@ -119,9 +126,18 @@ class PreparedAction internal constructor(
  * A desktop search. [ids] lists every match in the desktop's order when it can say (search.ids);
  * otherwise [nextOffset] pages through the matches. Nothing is left out silently: [total] counts them.
  */
-data class SessionSearch(val query: String, val total: Int, val ids: List<String> = emptyList(), val nextOffset: Int? = null, val truncated: Boolean = false) {
+data class SessionSearch(
+    val query: String,
+    val total: Int,
+    val ids: List<String> = emptyList(),
+    val nextOffset: Int? = null,
+    val truncated: Boolean = false,
+    val generation: Long = 0L,
+) {
     fun remaining(loaded: Set<String>): Int = if (ids.isNotEmpty()) ids.count { it !in loaded } else if (nextOffset != null) (total - nextOffset).coerceAtLeast(0) else 0
 }
+/** Protected local data alone exceeds the 20 MiB encrypted offline capacity bound (T16 / PAL-017). */
+class CacheCapacityException(message: String = "PAL offline storage is full (20 MiB limit). Send or remove existing drafts or images before adding more.") : IllegalStateException(message)
 /** A read's result arrived after the desktop, the connection or the transcript it was asked for changed. */
 class StaleResultException : IllegalStateException("This changed on the desktop while it was loading, so it was not shown. Try again.")
 /**
@@ -223,6 +239,13 @@ class PALRepository(context: Context) {
     @Volatile private var restoreBlocked = true; @Volatile private var cacheDirty = false
     private val flushLock = Any(); private var flushJob: Job? = null
     @Volatile private var ackedCursor: Pair<Long, String>? = null
+    private val accounting = CacheRetention.LiveAccountingCache()
+    private val stagedExpiryDeletions = HashSet<String>()
+    @Volatile private var searchGeneration = 0L
+    @Volatile private var catalogGeneration = 0L
+    @Volatile private var catalogTracker: CatalogHydrationTracker? = null
+    private var lastWriteResult: WriteResult = WriteResult.Ok
+    private enum class WriteResult { Ok, IoError, CapacityExceeded }
     private val unlockReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) { scope.launch {
             if (restoreBlocked) { if (restore() && keepConnected()) connect() } else if (cacheDirty) flushNow()
@@ -646,7 +669,7 @@ class PALRepository(context: Context) {
     suspend fun discardUnreadableCache() {
         check(restoreFailure?.repair == true) { "Only private data that cannot be read is discarded here." }
         commitGate.invalidate()
-        restoreMutex.withLock { stateMutex.withLock { store.clear(); _state.value = MobileState(restoreReady = true); cacheDirty = false; restoreBlocked = false; restoreFailure = null } }
+        restoreMutex.withLock { stateMutex.withLock { store.clear(); accounting.reset(); stagedExpiryDeletions.clear(); catalogTracker = null; _state.value = MobileState(restoreReady = true); cacheDirty = false; restoreBlocked = false; restoreFailure = null } }
         synchronized(this) { terminalBlocked = false; authRejections.reset() }
     }
     suspend fun forget() {
@@ -656,7 +679,7 @@ class PALRepository(context: Context) {
         val staged = _state.value.stagedPairing?.desktop
         if (desktop == null && staged == null) return
         stopMonitoring("Forgotten"); synchronized(flushLock) { flushJob?.cancel(); flushJob = null }
-        desktop?.let { runCatching { pairing.delete(it) } }; staged?.let { runCatching { pairing.delete(it) } }; stateMutex.withLock { authorizedSessionIds = emptySet(); store.clear(); _state.value = MobileState(restoreReady = true); cacheDirty = false }
+        desktop?.let { runCatching { pairing.delete(it) } }; staged?.let { runCatching { pairing.delete(it) } }; stateMutex.withLock { authorizedSessionIds = emptySet(); store.clear(); accounting.reset(); stagedExpiryDeletions.clear(); catalogTracker = null; _state.value = MobileState(restoreReady = true); cacheDirty = false }
         pairingTransition = false; approvalRetirements.clear(); questionDraftIdentities.clear(); approvalMutationIdentities.clear()
         _questionDrafts.value = emptyMap(); _approvalMutations.value = emptySet()
         synchronized(this) { terminalBlocked = false; authRejections.reset() }
@@ -699,38 +722,99 @@ class PALRepository(context: Context) {
     /**
      * Searches every in-scope conversation on the desktop, including ones this phone has not cached.
      * The first matches load at once; [loadMoreSearchResults] continues, so no match is hidden.
+     * Each invocation captures normalized query text and a fresh generation so superseded results
+     * and errors leave the newer search completely untouched (T15 / PAL-015).
      */
     suspend fun searchSessions(query: String): List<Session> {
         if (query.isBlank() || !_state.value.supports("sessions.list")) return emptyList()
         val text = query.trim().take(200)
+        val gen = ++searchGeneration
         val withIds = _state.value.has("search.ids")
         val fence = fence()
-        val result = request("sessions.list", buildJsonObject { put("filter", text); put("offset", 0); if (withIds) put("withIds", true) }).jsonObject
+        val result = try {
+            request("sessions.list", buildJsonObject { put("filter", text); put("offset", 0); if (withIds) put("withIds", true) }).jsonObject
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Throwable) {
+            if (gen != searchGeneration) throw StaleResultException()
+            throw failure
+        }
+        if (gen != searchGeneration) return emptyList()
         val items = result["items"]?.jsonArray.orEmpty().map { WireCodec.json.decodeFromJsonElement(Session.serializer(), it) }
         val ids = result["ids"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }.orEmpty()
-        val search = SessionSearch(text, result["total"]?.jsonPrimitive?.intOrNull ?: (ids.size.takeIf { withIds } ?: items.size),
-            ids, if (withIds) null else result["nextOffset"]?.jsonPrimitive?.intOrNull, result["idsTruncated"]?.jsonPrimitive?.booleanOrNull == true)
-        mergeSummaries(items, fence) { it.copy(search = search) }
-        return items
+        val search = SessionSearch(
+            query = text,
+            total = result["total"]?.jsonPrimitive?.intOrNull ?: (ids.size.takeIf { withIds } ?: items.size),
+            ids = ids,
+            nextOffset = if (withIds) null else result["nextOffset"]?.jsonPrimitive?.intOrNull,
+            truncated = result["idsTruncated"]?.jsonPrimitive?.booleanOrNull == true,
+            generation = gen,
+        )
+        mergeSummaries(items, fence) { current ->
+            if (gen != searchGeneration) current else current.copy(search = search)
+        }
+        return if (gen == searchGeneration) items else emptyList()
     }
     /** The next matches of the current search: by ID when the desktop listed them, else by offset. */
     suspend fun loadMoreSearchResults() {
         val search = _state.value.search ?: return
+        val gen = search.generation
+        val normalizedQuery = search.query
+        if (gen != searchGeneration) return
         if (search.ids.isNotEmpty() && _state.value.supports("sessions.batch")) {
             val loaded = _state.value.sessions.mapTo(HashSet(), Session::id)
             val next = search.ids.filter { it !in loaded }.take(50).ifEmpty { return }
+            val nextSet = next.toHashSet()
             val fence = fence()
-            val result = request("sessions.batch", buildJsonObject { put("sessionIds", JsonArray(next.map(::JsonPrimitive))) }).jsonObject
-            val items = result["items"]?.jsonArray.orEmpty().map { WireCodec.json.decodeFromJsonElement(Session.serializer(), it) }
-            val gone = result["missing"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }.orEmpty().toSet()
-            mergeSummaries(items, fence) { current -> current.copy(search = current.search?.takeIf { it.query == search.query }?.let { it.copy(ids = it.ids - gone, total = it.total - gone.size) }) }
+            val result = try {
+                request("sessions.batch", buildJsonObject { put("sessionIds", JsonArray(next.map(::JsonPrimitive))) }).jsonObject
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Throwable) {
+                if (gen != searchGeneration) throw StaleResultException()
+                throw failure
+            }
+            if (gen != searchGeneration) return
+            val items = result["items"]?.jsonArray.orEmpty()
+                .map { WireCodec.json.decodeFromJsonElement(Session.serializer(), it) }
+                .filter { it.id in nextSet }
+            val gone = result["missing"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }.orEmpty()
+                .filterTo(HashSet()) { it in nextSet }
+            val progressed = items.isNotEmpty() || gone.isNotEmpty()
+            mergeSummaries(items, fence) { current ->
+                val active = current.search
+                if (gen != searchGeneration || active == null || active.generation != gen || active.query != normalizedQuery) {
+                    current
+                } else if (!progressed) {
+                    current.copy(search = active.copy(ids = active.ids - nextSet, total = (active.total - nextSet.size).coerceAtLeast(0)))
+                } else {
+                    current.copy(search = active.copy(ids = active.ids - gone, total = (active.total - gone.size).coerceAtLeast(0)))
+                }
+            }
             return
         }
         val offset = search.nextOffset ?: return
         val fence = fence()
-        val result = request("sessions.list", buildJsonObject { put("filter", search.query); put("offset", offset) }).jsonObject
+        val result = try {
+            request("sessions.list", buildJsonObject { put("filter", normalizedQuery); put("offset", offset) }).jsonObject
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Throwable) {
+            if (gen != searchGeneration) throw StaleResultException()
+            throw failure
+        }
+        if (gen != searchGeneration) return
         val items = result["items"]?.jsonArray.orEmpty().map { WireCodec.json.decodeFromJsonElement(Session.serializer(), it) }
-        mergeSummaries(items, fence) { current -> current.copy(search = current.search?.takeIf { it.query == search.query }?.copy(nextOffset = result["nextOffset"]?.jsonPrimitive?.intOrNull)) }
+        val rawNext = result["nextOffset"]?.jsonPrimitive?.intOrNull
+        val nextOffset = rawNext?.takeIf { it > offset }
+        mergeSummaries(items, fence) { current ->
+            val active = current.search
+            if (gen != searchGeneration || active == null || active.generation != gen || active.query != normalizedQuery) {
+                current
+            } else {
+                current.copy(search = active.copy(nextOffset = nextOffset))
+            }
+        }
     }
     private suspend fun mergeSummaries(items: List<Session>, fence: ReadFence? = null, extra: (MobileState) -> MobileState = { it }) = updateState(remoteFence = fence, checkEpoch = false) { current ->
         // A summary from an older connection or pairing could restore a conversation that left scope.
@@ -802,12 +886,13 @@ class PALRepository(context: Context) {
         scope.launch {
             val result = try {
                 completeAction(action, signWithoutAuthentication(action))
-                clearAcceptedDraft(sessionId, sentText, attachmentIds, action.params.getValue("expectedDraftRevision").jsonPrimitive.content)
                 Result.success(Unit)
             } catch (cancelled: CancellationException) { throw cancelled } catch (error: Throwable) { Result.failure(error) }
             withContext(Dispatchers.Main) { done(result) }
         }
     }
+    suspend fun dismissLegacySendReview() = updateState { it.copy(legacySendCleanupReview = false) }
+    suspend fun dismissCacheCapacityNotice() = updateState { it.copy(cacheCapacityExceeded = false) }
     /** The desktop's current time as this phone estimates it from the last sign-in. */
     fun desktopTime(): Long = System.currentTimeMillis() + serverOffset
     /** Records a committed upload in the repository's lifetime. */
@@ -820,11 +905,12 @@ class PALRepository(context: Context) {
         }
     }
 
-    suspend fun saveLocalDraft(sessionId: String, text: String, immediate: Boolean = false) = updateState(immediate = immediate) { current ->
+    suspend fun saveLocalDraft(sessionId: String, text: String, immediate: Boolean = false) = updateState(immediate = immediate, revertOnFailure = immediate) { current ->
         val session = current.sessions.firstOrNull { it.id == sessionId } ?: return@updateState current; val old = current.drafts[sessionId] ?: current.draft(session)
-        val otherDraftBytes = current.drafts.filterKeys { it != sessionId }.values.sumOf { it.text.toByteArray().size }
-        require(otherDraftBytes + text.toByteArray().size + current.attachments.sumOf { it.size } <= 19 * 1024 * 1024) { "Private offline drafts have reached the 20 MiB device limit" }
-        current.copy(drafts = current.drafts + (sessionId to old.edited(text, session)))
+        val draftBytes = accounting.totalDraftBytesIfEdited(current.drafts, sessionId, text)
+        val blobBytes = current.attachments.distinctBy(LocalAttachment::id).sumOf { SecureStore.encryptedSize(it.size) }
+        if (draftBytes + blobBytes > 19L * 1024 * 1024) throw CacheCapacityException("Private offline drafts have reached the 20 MiB device limit")
+        current.copy(drafts = current.drafts + (sessionId to old.edited(text, session)), cacheCapacityExceeded = false)
     }
     /** Once dispatched, an autosave must finish even if typing, rotation or navigation replaces the editor. */
     fun autosaveDraft(sessionId: String) {
@@ -1011,16 +1097,26 @@ class PALRepository(context: Context) {
         val result = request("sessions.messages", buildJsonObject { put("sessionId", sessionId); put("limit", 100) }).jsonObject
         val incoming = result["items"]?.jsonArray?.map { WireCodec.json.decodeFromJsonElement(Message.serializer(), it) }.orEmpty()
         val before = result["before"]?.jsonPrimitive?.contentOrNull
-        updateState(System.currentTimeMillis(), remoteFence = fence) { current -> if (current.sessions.none { it.id == sessionId }) current
-            else current.copy(messages = mergeMessages(current.messages, incoming), messagesBefore = if (before == null) current.messagesBefore - sessionId else current.messagesBefore + (sessionId to before)) }
+        updateState(System.currentTimeMillis(), remoteFence = fence) { current ->
+            if (current.sessions.none { it.id == sessionId }) return@updateState current
+            val baseBoundaries = current.historyBoundaries.ifEmpty { CacheReconciler.boundariesFrom(current.messagesBefore) }
+            val merged = CacheReconciler.mergeHistoryPage(current.messages, baseBoundaries, sessionId, incoming, before, requestedBefore = null)
+            current.copy(messages = merged.messages, historyBoundaries = merged.boundaries, messagesBefore = merged.messagesBeforeMap())
+        }
     }
     suspend fun loadOlderMessages(sessionId: String) {
         val before = _state.value.messagesBefore[sessionId] ?: return
         val fence = fence()
         val result = request("sessions.messages", buildJsonObject { put("sessionId", sessionId); put("before", before); put("limit", 100) }).jsonObject
-        val incoming = result["items"]?.jsonArray?.map { WireCodec.json.decodeFromJsonElement(Message.serializer(), it) }.orEmpty(); val next = result["before"]?.jsonPrimitive?.contentOrNull
-        updateState(System.currentTimeMillis(), remoteFence = fence) { current -> if (current.sessions.none { it.id == sessionId }) current
-            else current.copy(messages = mergeMessages(current.messages, incoming), messagesBefore = if (next == null) current.messagesBefore - sessionId else current.messagesBefore + (sessionId to next)) }
+        val incoming = result["items"]?.jsonArray?.map { WireCodec.json.decodeFromJsonElement(Message.serializer(), it) }.orEmpty()
+        val next = result["before"]?.jsonPrimitive?.contentOrNull
+        updateState(System.currentTimeMillis(), remoteFence = fence) { current ->
+            if (current.sessions.none { it.id == sessionId }) return@updateState current
+            if (current.messagesBefore[sessionId] != before) return@updateState current
+            val baseBoundaries = current.historyBoundaries.ifEmpty { CacheReconciler.boundariesFrom(current.messagesBefore) }
+            val merged = CacheReconciler.mergeHistoryPage(current.messages, baseBoundaries, sessionId, incoming, next, requestedBefore = before)
+            current.copy(messages = merged.messages, historyBoundaries = merged.boundaries, messagesBefore = merged.messagesBeforeMap())
+        }
     }
     /** The newest Activity page; [loadOlderActivity] continues past it when the desktop pages Activity. */
     suspend fun loadActivity(sessionId: String) {
@@ -1088,10 +1184,18 @@ class PALRepository(context: Context) {
             throw IllegalStateException("PAL wasn't allowed to read this image. Share or pick it again from the app that has it.", denied)
         }
         require(_state.value.attachments.filter { it.sessionId == sessionId }.size < 4) { "A message can contain at most four images" }
-        require(_state.value.attachments.sumOf { it.size } + _state.value.drafts.values.sumOf { it.text.toByteArray().size } + attachment.size <= 19 * 1024 * 1024) { "Private offline media has reached the 20 MiB device limit" }
+        val distinctBlobBytes = _state.value.attachments.distinctBy(LocalAttachment::id).sumOf { SecureStore.encryptedSize(it.size) }
+        val draftBytes = stateMutex.withLock { accounting.syncDrafts(_state.value.drafts) }
+        if (distinctBlobBytes + draftBytes + SecureStore.encryptedSize(attachment.size) > CacheRetention.PERSISTED_BYTES) {
+            throw CacheCapacityException()
+        }
         store.writeBlob(attachment.id, bytes)
-        // Not imported until its record is saved; the image file goes with a failed save.
-        if (!updateState(immediate = true, revertOnFailure = true) { it.copy(attachments = it.attachments + attachment) }) { runCatching { store.deleteBlob(attachment.id) }; error(PRIVATE_CACHE_ERROR) }
+        // Not imported until its record is saved within the 20 MiB encrypted budget; the image file goes with a failed save.
+        if (!updateState(immediate = true, revertOnFailure = true) { it.copy(attachments = it.attachments + attachment) }) {
+            runCatching { store.deleteBlob(attachment.id) }
+            if (lastWriteResult == WriteResult.CapacityExceeded) throw CacheCapacityException()
+            error(PRIVATE_CACHE_ERROR)
+        }
         return attachment
     }
     suspend fun attachmentPreview(localId: String): ByteArray {
@@ -1234,9 +1338,9 @@ class PALRepository(context: Context) {
         if (command.method == "sessions.send") {
             val status = acceptedSendStatus(result)
             if (status == null) { markPending(command.commandId, "unknown"); throw CommandPendingException(command.commandId) }
-            // A queued result acknowledges durable broker ownership, so the user
-            // can send the next follow-up without an uncertain-command barrier.
-            if (status == "queued") removePending(command.commandId) else markPending(command.commandId, status)
+            // Unify immediate, queued and accepted send outcomes with atomic draft/image cleanup.
+            val nextPendingStatus = if (status == "queued" || status == "completed") null else status
+            settleAcceptedSend(command, nextPendingStatus)
         } else settleCommand(command, retireApproval = command.method == "approvals.answer")
         return result
     }
@@ -1251,9 +1355,9 @@ class PALRepository(context: Context) {
             // only its completed result confirms provider acceptance to the UI.
             "accepted" -> { markPending(command.commandId, "accepted"); throw CommandPendingException(command.commandId) }
             "completed" -> {
-                settleCommand(command, retireApproval = command.method == "approvals.answer")
-                // A send confirmed only now (its reply was lost) clears its text and images as an answered send does.
-                if (command.method == "sessions.send") acceptedLater(command)
+                // Commit send outcome settlement and draft/image cleanup together before deleting blobs.
+                if (command.method == "sessions.send") settleAcceptedSend(command, nextPendingStatus = null)
+                else settleCommand(command, retireApproval = command.method == "approvals.answer")
                 status["result"] ?: JsonNull
             }
             "failed" -> { val failure = status["error"] as? JsonObject
@@ -1265,12 +1369,16 @@ class PALRepository(context: Context) {
             else -> { markUnknown(command); throw CommandPendingException(command.commandId) }
         }
     }
-    private suspend fun acceptedLater(command: PendingCommand) {
-        val sessionId = command.sessionId ?: return
-        val text = command.params["text"]?.jsonPrimitive?.contentOrNull ?: return // params are withheld after a grant change
-        val remote = command.params["attachments"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }.orEmpty().toSet()
-        val revision = command.params["expectedDraftRevision"]?.jsonPrimitive?.contentOrNull ?: return
-        clearAcceptedDraft(sessionId, text, _state.value.attachments.filter { it.sessionId == sessionId && it.remoteAttachmentId in remote }.mapTo(HashSet(), LocalAttachment::id), revision)
+    private suspend fun settleAcceptedSend(command: PendingCommand, nextPendingStatus: String?) {
+        var blobsToDelete = emptySet<String>()
+        val saved = updateState(immediate = true, revertOnFailure = true) { current ->
+            val settled = CacheReconciler.settleAcceptedSend(current, command, welcome?.scopeVersion, nextPendingStatus)
+            blobsToDelete = settled.blobsToDelete
+            settled.state.copy(legacySendCleanupReview = current.legacySendCleanupReview || settled.needsLegacyReview)
+        }
+        check(saved) { PRIVATE_CACHE_ERROR }
+        blobsToDelete.forEach { store.deleteBlob(it) }
+        snapshotRequests.trySend(Unit)
     }
     private fun rememberCapture(value: JsonObject) {
         val id = value["captureId"]?.jsonPrimitive?.contentOrNull ?: return
@@ -1570,14 +1678,33 @@ class PALRepository(context: Context) {
             hydrationFence = snapshotFence.copy(cacheEpoch = snapshot.cacheEpoch ?: current.cacheEpoch)
             visibleApprovals = approvalRetirements.visible(snapshot.approvals)
             val visibleSnapshot = snapshot.copy(approvals = visibleApprovals)
-            val base = if (snapshot.cacheEpoch != null && snapshot.cacheEpoch != current.cacheEpoch) current.copy(messages = emptyList()) else current; val merged = CacheReconciler.merge(base, visibleSnapshot, selected); current.copy(sessions = merged.sessions, messages = merged.messages, approvals = merged.approvals, drafts = merged.drafts,
-            projects = snapshot.projects, providers = snapshot.providers, permissions = snapshot.permissions, settings = snapshot.settings, cursor = snapshot.cursor,
-            selectedSessionId = current.selectedSessionId?.takeIf { id -> merged.sessions.any { it.id == id } }, attachments = current.attachments.filter { it.sessionId in authorized },
-            scrollPositions = current.scrollPositions.filterKeys { it in authorized },
-            erasures = current.erasures.filter { it.sessionId in authorized },
-            // An authoritative snapshot settles unknown approval answers and self-correcting commands.
-            pendingCommands = CommandOutcomes.afterSnapshot(CacheReconciler.retainAuthorizedCommands(current.pendingCommands, authorized, authorizedProjects, welcome?.scopeVersion)),
-            cacheEpoch = snapshot.cacheEpoch ?: current.cacheEpoch, messagesBefore = if (selected == null) current.messagesBefore else snapshot.messagesBefore?.let { current.messagesBefore + (selected to it) } ?: (current.messagesBefore - selected), lastError = null)
+            val epochChanged = snapshot.cacheEpoch != null && snapshot.cacheEpoch != current.cacheEpoch
+            val base = if (epochChanged) {
+                current.copy(messages = emptyList(), messagesBefore = emptyMap(), historyBoundaries = emptyMap())
+            } else current
+            val merged = CacheReconciler.merge(base, visibleSnapshot, selected)
+            current.copy(
+                sessions = merged.sessions,
+                messages = merged.messages,
+                approvals = merged.approvals,
+                drafts = merged.drafts,
+                projects = snapshot.projects,
+                providers = snapshot.providers,
+                permissions = snapshot.permissions,
+                settings = snapshot.settings,
+                cursor = snapshot.cursor,
+                selectedSessionId = current.selectedSessionId?.takeIf { id -> merged.sessions.any { it.id == id } },
+                attachments = current.attachments.filter { it.sessionId in authorized },
+                scrollPositions = current.scrollPositions.filterKeys { it in authorized },
+                erasures = current.erasures.filter { it.sessionId in authorized },
+                // An authoritative snapshot settles unknown approval answers and self-correcting commands.
+                pendingCommands = CommandOutcomes.afterSnapshot(CacheReconciler.retainAuthorizedCommands(current.pendingCommands, authorized, authorizedProjects, welcome?.scopeVersion)),
+                cacheEpoch = snapshot.cacheEpoch ?: current.cacheEpoch,
+                historyBoundaries = merged.boundaries,
+                messagesBefore = merged.messagesBeforeMap(),
+                catalogLoadStalled = false,
+                lastError = null,
+            )
         }) return
         val committedFence = hydrationFence ?: return
         if (!fenceCurrent(committedFence)) return
@@ -1585,57 +1712,107 @@ class PALRepository(context: Context) {
         // Their records left the cache with the snapshot; the files follow once that is saved.
         if (outOfScope.isNotEmpty()) { flushNow(); commitGate.commit(committedFence, { !cacheDirty && fenceCurrent(committedFence) }) { outOfScope.filter { id -> _state.value.attachments.none { it.id == id } }.forEach { store.deleteBlob(it) } } }
         synced.value += 1
-        hydrateSessions(snapshot, committedFence)
+        val loadedNow = _state.value.sessions.mapTo(HashSet(), Session::id)
+        val tracker = CatalogHydrationTracker(
+            deviceId = _state.value.desktop?.deviceId,
+            authorityGeneration = committedFence.authorityGeneration,
+            snapshotGeneration = committedFence.snapshotGeneration,
+            catalogGeneration = ++catalogGeneration,
+            initialSessionIds = snapshot.sessionIds.takeIf { _state.value.supports("sessions.batch") },
+            alreadyLoaded = loadedNow,
+            initialLegacyOffset = snapshot.nextSessionOffset,
+        )
+        catalogTracker = tracker
+        hydrateFromTracker(tracker, committedFence, HYDRATION_BATCHES)
         Unit
     }
     /**
-     * Loads the summaries a snapshot named but did not include. By ID (sessions.batch) the snapshot's
-     * own sessionIds decide what exists, so a change in order meanwhile cannot skip one, and an ID that
-     * left scope is never brought back. An older desktop pages by offset. Either way the work per
-     * snapshot is bounded; what remains is counted in sessionsNotLoaded and loads on request.
+     * Loads the summaries a snapshot named but did not include, advancing an ordered outstanding-ID
+     * set (or legacy continuation offset) per catalog generation so missing IDs never waste rounds
+     * and Load more continues beyond the initial window (T15 / PAL-014).
      */
-    private suspend fun hydrateSessions(snapshot: SyncSnapshot, origin: ReadFence, batches: Int = HYDRATION_BATCHES) {
-        val ids = snapshot.sessionIds
-        if (ids != null && _state.value.supports("sessions.batch")) { hydrateById(ids, batches, origin); return }
-        val first = snapshot.nextSessionOffset
-        if (first == null) { updateState(remoteFence = origin) { it.copy(sessionsNotLoaded = 0) }; return }
+    private suspend fun hydrateFromTracker(tracker: CatalogHydrationTracker, origin: ReadFence, batches: Int = HYDRATION_BATCHES) {
+        if (tracker.usesBatch && _state.value.supports("sessions.batch")) {
+            var rounds = 0
+            while (rounds++ < batches) {
+                val next = tracker.nextBatch(50)
+                if (next.isEmpty()) break
+                val nextSet = next.toHashSet()
+                val result = request("sessions.batch", buildJsonObject { put("sessionIds", JsonArray(next.map(::JsonPrimitive))) }).jsonObject
+                val items = result["items"]?.jsonArray.orEmpty()
+                    .map { WireCodec.json.decodeFromJsonElement(Session.serializer(), it) }
+                    .filter { it.id in nextSet }
+                val gone = result["missing"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }.orEmpty()
+                    .filterTo(HashSet()) { it in nextSet }
+                var stalled = false
+                if (!updateState(remoteFence = origin) { current ->
+                    val update = tracker.recordBatch(next, items.mapTo(HashSet(), Session::id), gone)
+                    stalled = update.stalled
+                    authorizedSessionIds = authorizedSessionIds - update.missingIds
+                    val existing = current.sessions.associateBy(Session::id)
+                    val incoming = items
+                        .filter { it.id in update.acceptedIds && it.id in authorizedSessionIds }
+                        .map { CacheReconciler.mergeSession(existing[it.id], it) }
+                        .associateBy(Session::id)
+                    current.copy(
+                        sessions = current.sessions.filterNot { it.id in incoming || it.id in update.missingIds } + incoming.values,
+                        sessionsNotLoaded = update.remaining,
+                        catalogLoadStalled = update.stalled,
+                    )
+                }) return
+                if (stalled) break
+            }
+            updateState(remoteFence = origin) { current ->
+                current.copy(sessionsNotLoaded = tracker.remainingCount(current.sessions.size), catalogLoadStalled = tracker.stalled)
+            }
+            return
+        }
+        if (tracker.legacyNextOffset == null) {
+            updateState(remoteFence = origin) { it.copy(sessionsNotLoaded = 0, catalogLoadStalled = false) }
+            return
+        }
         if (!_state.value.supports("sessions.list")) return
-        var offset: Int? = first; var pages = 0
-        while (offset != null && pages++ < batches) {
-            val result = request("sessions.list", buildJsonObject { put("offset", offset) }).jsonObject
+        var pages = 0
+        while (tracker.legacyNextOffset != null && pages++ < batches) {
+            val requestedOffset = tracker.legacyNextOffset ?: break
+            val result = request("sessions.list", buildJsonObject { put("offset", requestedOffset) }).jsonObject
             val items = result["items"]?.jsonArray.orEmpty().map { WireCodec.json.decodeFromJsonElement(Session.serializer(), it) }
+            val nextOffset = result["nextOffset"]?.jsonPrimitive?.intOrNull
+            var stalled = false
             if (!updateState(remoteFence = origin) { current ->
                 val existing = current.sessions.associateBy(Session::id)
-                val incoming = items.filter { ids == null || it.id in authorizedSessionIds }.map { CacheReconciler.mergeSession(existing[it.id], it) }.associateBy(Session::id)
-                current.copy(sessions = current.sessions.filterNot { it.id in incoming } + incoming.values)
+                val filtered = items.filter { authorizedSessionIds.isEmpty() || it.id in authorizedSessionIds }
+                val addedNew = filtered.count { it.id !in existing }
+                val incoming = filtered.map { CacheReconciler.mergeSession(existing[it.id], it) }.associateBy(Session::id)
+                val nextSessions = current.sessions.filterNot { it.id in incoming } + incoming.values
+                val update = tracker.recordLegacyPage(requestedOffset, nextOffset, nextSessions.size, addedNew)
+                stalled = update.stalled
+                current.copy(
+                    sessions = nextSessions,
+                    sessionsNotLoaded = update.remaining,
+                    catalogLoadStalled = update.stalled,
+                )
             }) return
-            offset = result["nextOffset"]?.jsonPrimitive?.intOrNull
+            if (stalled) break
         }
-        val total = ids?.size
-        updateState(remoteFence = origin) { current -> current.copy(sessionsNotLoaded = if (offset == null) 0 else total?.let { all -> (all - current.sessions.count { it.id in ids }).coerceAtLeast(1) } ?: 1) }
-    }
-    private suspend fun hydrateById(ids: List<String>, batches: Int, origin: ReadFence) {
-        var rounds = 0
-        while (rounds++ < batches) {
-            val loaded = _state.value.sessions.mapTo(HashSet(), Session::id)
-            val next = ids.filter { it !in loaded }.take(50)
-            if (next.isEmpty()) break
-            val result = request("sessions.batch", buildJsonObject { put("sessionIds", JsonArray(next.map(::JsonPrimitive))) }).jsonObject
-            val items = result["items"]?.jsonArray.orEmpty().map { WireCodec.json.decodeFromJsonElement(Session.serializer(), it) }
-            val gone = result["missing"]?.jsonArray?.mapNotNull { it.jsonPrimitive.contentOrNull }.orEmpty().toSet()
-            // A summary arriving after a newer snapshot removed its conversation is not reinserted.
-            if (!updateState(remoteFence = origin) { current ->
-                val authorized = authorizedSessionIds - gone
-                val existing = current.sessions.associateBy(Session::id)
-                val incoming = items.filter { it.id in authorized }.map { CacheReconciler.mergeSession(existing[it.id], it) }.associateBy(Session::id)
-                current.copy(sessions = current.sessions.filterNot { it.id in incoming || it.id in gone } + incoming.values)
-            }) return
-            if (items.isEmpty() && gone.isEmpty()) break
+        updateState(remoteFence = origin) { current ->
+            current.copy(sessionsNotLoaded = tracker.remainingCount(current.sessions.size), catalogLoadStalled = tracker.stalled)
         }
-        updateState(remoteFence = origin) { current -> val loaded = current.sessions.mapTo(HashSet(), Session::id); current.copy(sessionsNotLoaded = ids.count { it !in loaded }) }
     }
     /** Continues loading conversations a snapshot named that are not on this phone yet. */
-    suspend fun loadMoreSessions() { if (_state.value.supports("sync.open")) snapshotRequests.trySend(Unit) }
+    suspend fun loadMoreSessions() {
+        val tracker = catalogTracker
+        val origin = fence()
+        if (tracker != null && tracker.matches(_state.value.desktop?.deviceId, origin.authorityGeneration, origin.snapshotGeneration)) {
+            syncMutex.withLock {
+                if (catalogTracker === tracker && fenceCurrent(origin)) {
+                    hydrateFromTracker(tracker, origin, HYDRATION_BATCHES)
+                    return
+                }
+            }
+        }
+        if (_state.value.supports("sync.open")) snapshotRequests.trySend(Unit)
+    }
     private suspend fun handleEvent(webSocket: WebSocket, event: Event) { when (event.name) {
         "snapshot.changed" -> snapshotRequests.trySend(Unit).let { }
         "attachment.progress" -> event.data["uploadId"]?.jsonPrimitive?.contentOrNull?.let { uploadProgress.remove(it)?.complete(event.data) }
@@ -1674,7 +1851,7 @@ class PALRepository(context: Context) {
         val desktop = _state.value.desktop; val staged = _state.value.stagedPairing?.desktop
         synchronized(this) { socket = null; welcome = null; endConnection(); shouldMonitor = false; terminalBlocked = true; refreshJob?.cancel(); reconnectJob?.cancel(); webSocket.cancel(); failWaiters(reason) }
         synchronized(flushLock) { flushJob?.cancel(); flushJob = null }
-        if (desktop != null) runCatching { pairing.delete(desktop) }; if (staged != null) runCatching { pairing.delete(staged) }; stateMutex.withLock { authorizedSessionIds = emptySet(); runCatching { store.clear() }.onFailure { Log.w(TAG, "The private cache could not be removed", it) }; _state.value = MobileState(restoreReady = true, connection = ConnectionState.Unpaired, lastError = reason); cacheDirty = false }
+        if (desktop != null) runCatching { pairing.delete(desktop) }; if (staged != null) runCatching { pairing.delete(staged) }; stateMutex.withLock { authorizedSessionIds = emptySet(); accounting.reset(); stagedExpiryDeletions.clear(); catalogTracker = null; runCatching { store.clear() }.onFailure { Log.w(TAG, "The private cache could not be removed", it) }; _state.value = MobileState(restoreReady = true, connection = ConnectionState.Unpaired, lastError = reason); cacheDirty = false }
         pairingTransition = false; approvalRetirements.clear(); questionDraftIdentities.clear(); approvalMutationIdentities.clear()
         _questionDrafts.value = emptyMap(); _approvalMutations.value = emptySet()
     }
@@ -1703,6 +1880,9 @@ class PALRepository(context: Context) {
         orphans.forEach { runCatching { store.deleteBlob(it) } }
         val attachments = cache.attachments.filterNot { it.id in dangling }
         stateMutex.withLock {
+            accounting.reset()
+            stagedExpiryDeletions.clear()
+            catalogTracker = null
             lastVerified = cache.lastVerifiedAt
             _state.value = MobileState(restoreReady = true, desktop = cache.desktop, stagedPairing = cache.stagedPairing,
             connection = cache.desktop?.let { ConnectionState.Offline("Not connected", cache.lastVerifiedAt, OfflineKind.NotConnected) } ?: ConnectionState.Unpaired,
@@ -1720,7 +1900,8 @@ class PALRepository(context: Context) {
      * Applies [transform] to the state the app shows. Ordinary updates are written to the
      * encrypted cache at most once per [PERSIST_DEBOUNCE_MS]; [immediate] writes now and
      * returns whether the write succeeded, for changes that must survive a crash (command
-     * IDs, attachments, a draft about to be sent).
+     * IDs, attachments, a draft about to be sent). Expired blob deletions are staged and
+     * executed ONLY after the replacement metadata commits (T16 / PAL-017).
      */
     private suspend fun updateState(verifiedAt: Long? = lastVerified, immediate: Boolean = false, revertOnFailure: Boolean = false, remoteFence: ReadFence? = null, checkEpoch: Boolean = true, transform: (MobileState) -> MobileState): Boolean {
         val apply: suspend () -> Boolean = apply@{
@@ -1730,28 +1911,93 @@ class PALRepository(context: Context) {
             val transformed = transform(previous)
             val cutoff = System.currentTimeMillis() - CacheRetention.PERSISTED_AGE_MS
             val expired = transformed.attachments.filter { it.createdAt < cutoff }
-            expired.forEach { store.deleteBlob(it.id) }
-            val attachments = transformed.attachments.filter { it.createdAt >= cutoff }
+            val expiredIds = expired.mapTo(HashSet(), LocalAttachment::id)
+            val attachments = if (expired.isEmpty()) transformed.attachments else transformed.attachments.filter { it.createdAt >= cutoff }
             // Only the open conversation keeps a hydrated desktop draft; others reload it when opened.
-            val sessions = transformed.sessions.map { if (it.id != transformed.selectedSessionId && transformed.drafts[it.id]?.dirty != true) it.copy(draft = "", draftIncluded = false) else it }
-            val (messages, cursors) = CacheRetention.liveBound(transformed.messages, transformed.messagesBefore, transformed.selectedSessionId)
-            val next = transformed.copy(sessions = sessions, messages = messages, messagesBefore = cursors, attachments = attachments, lastError = if (expired.isNotEmpty()) "Image drafts older than seven days were removed from this phone" else transformed.lastError)
+            val sessions = if (transformed.sessions === previous.sessions &&
+                transformed.selectedSessionId == previous.selectedSessionId &&
+                transformed.drafts === previous.drafts
+            ) transformed.sessions else transformed.sessions.map {
+                if (it.id != transformed.selectedSessionId && transformed.drafts[it.id]?.dirty != true) it.copy(draft = "", draftIncluded = false) else it
+            }
+            val baseBoundaries = if (transformed.historyBoundaries.isNotEmpty() || transformed.messagesBefore.isEmpty()) {
+                transformed.historyBoundaries
+            } else {
+                CacheReconciler.boundariesFrom(transformed.messagesBefore)
+            }
+            val (messages, boundaries) = accounting.liveBound(transformed.messages, baseBoundaries, transformed.selectedSessionId)
+            val cursors = if (boundaries === baseBoundaries && transformed.historyBoundaries.isNotEmpty()) {
+                transformed.messagesBefore
+            } else {
+                boundaries.mapNotNull { (k, v) -> (v as? HistoryBoundary.Cursor)?.let { k to it.before } }.toMap()
+            }
+            val next = transformed.copy(
+                sessions = sessions,
+                messages = messages,
+                historyBoundaries = boundaries,
+                messagesBefore = cursors,
+                attachments = attachments,
+                lastError = if (expired.isNotEmpty()) "Image drafts older than seven days were removed from this phone" else transformed.lastError,
+            )
             val ready = if (next.lastError == PRIVATE_CACHE_ERROR) next.copy(lastError = null) else next
+            if (expiredIds.isNotEmpty()) stagedExpiryDeletions.addAll(expiredIds)
             _state.value = ready
             if (!immediate) { cacheDirty = true; scheduleFlush(); return@apply true }
             // A step that is only complete once saved (an imported or reviewed image) is undone when saving fails.
-            val saved = writeLocked(ready, verifiedAt)
-            if (!saved && revertOnFailure) _state.value = previous.copy(lastError = PRIVATE_CACHE_ERROR)
-            saved
+            val outcome = writeLocked(ready, verifiedAt)
+            lastWriteResult = outcome
+            if (outcome != WriteResult.Ok && revertOnFailure) {
+                accounting.reset()
+                // Keep blobs intact for previous durable state; clear any newly staged expiries from the failed update.
+                val restoredIds = previous.attachments.mapTo(HashSet(), LocalAttachment::id)
+                stagedExpiryDeletions.removeAll(restoredIds)
+                val capacity = outcome == WriteResult.CapacityExceeded
+                _state.value = previous.copy(
+                    cacheCapacityExceeded = capacity || previous.cacheCapacityExceeded,
+                    lastError = if (capacity) CACHE_CAPACITY_ERROR else PRIVATE_CACHE_ERROR,
+                )
+            }
+            outcome == WriteResult.Ok
         }
         return if (remoteFence == null) stateMutex.withLock { apply() }
         else commitGate.commit(remoteFence, { fenceCurrent(remoteFence, checkEpoch) }, apply) ?: false
     }
-    /** Writes [ready] while holding the state lock; on success acknowledges its cursor to the desktop. */
-    private suspend fun writeLocked(ready: MobileState, verifiedAt: Long?): Boolean = try {
-        store.write(cached(ready, verifiedAt)); cacheDirty = false; acknowledge(ready.cursor); true
-    } catch (cancelled: CancellationException) { throw cancelled } catch (_: Throwable) {
-        cacheDirty = true; _state.value = ready.copy(lastError = PRIVATE_CACHE_ERROR); false
+    /** Writes [ready] while holding the state lock; enforces 20 MiB exact encrypted capacity and deletes staged unreferenced blobs ONLY after commit. */
+    private suspend fun writeLocked(ready: MobileState, verifiedAt: Long?): WriteResult {
+        val now = System.currentTimeMillis()
+        val distinctIds = ready.attachments.mapTo(HashSet(), LocalAttachment::id)
+        val blobSizes = try {
+            store.blobDiskSizes(distinctIds)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            emptyMap()
+        }
+        val fit = CacheRetention.fitToPersistedBudget(ready, now, verifiedAt, blobSizes)
+        if (!fit.fits) {
+            cacheDirty = true
+            _state.value = ready.copy(cacheCapacityExceeded = true, lastError = CACHE_CAPACITY_ERROR)
+            return WriteResult.CapacityExceeded
+        }
+        return try {
+            store.writeEncoded(fit.encodedClear)
+            cacheDirty = false
+            // Delete staged expiry blobs ONLY AFTER metadata commit succeeds AND recheck current references!
+            if (stagedExpiryDeletions.isNotEmpty()) {
+                val stillReferenced = (_state.value.attachments.map(LocalAttachment::id) + fit.persistedState.attachments.map(LocalAttachment::id)).toHashSet()
+                val toDelete = stagedExpiryDeletions.filter { it !in stillReferenced }
+                stagedExpiryDeletions.clear()
+                toDelete.forEach { id -> runCatching { store.deleteBlob(id) } }
+            }
+            acknowledge(ready.cursor)
+            WriteResult.Ok
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            cacheDirty = true
+            _state.value = ready.copy(lastError = PRIVATE_CACHE_ERROR)
+            WriteResult.IoError
+        }
     }
     private fun scheduleFlush() {
         synchronized(flushLock) {
@@ -1764,7 +2010,7 @@ class PALRepository(context: Context) {
         stateMutex.withLock {
             if (restoreBlocked || !cacheDirty) return@withLock
             val ready = if (_state.value.lastError == PRIVATE_CACHE_ERROR) _state.value.copy(lastError = null) else _state.value
-            if (writeLocked(ready, lastVerified)) _state.value = ready
+            if (writeLocked(ready, lastVerified) == WriteResult.Ok) _state.value = ready.copy(cacheCapacityExceeded = false)
         }
     }
     /** The desktop learns a cursor only after the state containing it is sealed on this phone. */
@@ -1779,28 +2025,8 @@ class PALRepository(context: Context) {
                 .onSuccess { if (socketGeneration == receipt.first && _state.value.cursor == cursor) ackedCursor = receipt }
         }
     }
-    private fun cached(state: MobileState, verifiedAt: Long?) = CacheRetention.persistable(state, System.currentTimeMillis()).let { persisted -> CachedState(
-        desktop = persisted.desktop,
-        stagedPairing = persisted.stagedPairing,
-        cursor = persisted.cursor,
-        sessions = persisted.sessions,
-        messages = persisted.messages,
-        approvals = persisted.approvals,
-        projects = persisted.projects,
-        providers = persisted.providers,
-        permissions = persisted.permissions,
-        settings = persisted.settings,
-        lastVerifiedAt = verifiedAt,
-        drafts = persisted.drafts.values.toList(),
-        pendingCommands = persisted.pendingCommands,
-        selectedSessionId = persisted.selectedSessionId,
-        attachments = persisted.attachments,
-        cacheEpoch = persisted.cacheEpoch,
-        scrollPositions = persisted.scrollPositions,
-        erasures = persisted.erasures,
-        desktopBuild = persisted.desktopBuild,
-        wake = persisted.wake,
-    ) }
+    private fun cached(state: MobileState, verifiedAt: Long?) =
+        CacheRetention.toCachedState(CacheRetention.persistable(state, System.currentTimeMillis()), verifiedAt)
     private suspend fun removePending(commandId: String) = updateState(immediate = true) { it.copy(pendingCommands = it.pendingCommands.filterNot { command -> command.commandId == commandId }) }
     private suspend fun markPending(commandId: String, status: String) = updateState(immediate = true) { current -> current.copy(pendingCommands = current.pendingCommands.map { if (it.commandId == commandId) it.copy(status = status) else it }) }
     private suspend fun retireApproval(identity: ApprovalIdentity) {
@@ -1833,12 +2059,38 @@ class PALRepository(context: Context) {
         val projectId = boundProjectId ?: directProject ?: sessionId?.let { id -> _state.value.sessions.firstOrNull { it.id == id }?.projectId }
         val answer = method == "approvals.answer"
         val title = label ?: sessionId?.let { id -> _state.value.sessions.firstOrNull { it.id == id }?.title?.take(60) }
-        return PendingCommand(commandId, method, params, System.currentTimeMillis(), paramsDigest = CanonicalJson.sha256(params), scopeVersion = welcome?.scopeVersion, sessionId = sessionId, projectId = projectId,
-            approvalId = approvalId.takeIf { answer }, approvalDigest = (params["digest"] as? JsonPrimitive)?.contentOrNull?.takeIf { answer }, label = title)
+        val isSend = method == "sessions.send"
+        val expectedDraftRevision = (params["expectedDraftRevision"] as? JsonPrimitive)?.contentOrNull?.takeIf { isSend }
+        val submittedTextHash = (params["text"] as? JsonPrimitive)?.contentOrNull?.takeIf { isSend }?.let(::draftHash)
+        val submittedAttachments = if (isSend && sessionId != null) {
+            val remoteIds = (params["attachments"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.orEmpty()
+            remoteIds.mapNotNull { remoteId ->
+                _state.value.attachments.firstOrNull { it.sessionId == sessionId && it.remoteAttachmentId == remoteId && it.reviewedAt != null }
+                    ?.let { SubmittedAttachmentRef(it.id, remoteId) }
+            }
+        } else null
+        return PendingCommand(
+            commandId = commandId,
+            method = method,
+            params = params,
+            createdAt = System.currentTimeMillis(),
+            paramsDigest = CanonicalJson.sha256(params),
+            scopeVersion = welcome?.scopeVersion,
+            sessionId = sessionId,
+            projectId = projectId,
+            approvalId = approvalId.takeIf { answer },
+            approvalDigest = (params["digest"] as? JsonPrimitive)?.contentOrNull?.takeIf { answer },
+            label = title,
+            deviceId = _state.value.desktop?.deviceId.takeIf { isSend },
+            expectedDraftRevision = expectedDraftRevision,
+            submittedTextHash = submittedTextHash,
+            submittedAttachments = submittedAttachments,
+        )
     }
     private fun revisionAfter(incoming: String, existing: String): Boolean = incoming.toBigIntegerOrNull()?.let { next -> existing.toBigIntegerOrNull()?.let { next > it } } ?: incoming != existing
     private companion object {
         const val PRIVATE_CACHE_ERROR = "Private cache is unavailable. Unlock the phone and retry."
+        const val CACHE_CAPACITY_ERROR = "PAL offline storage is full (20 MiB limit). Send or remove existing drafts or images before adding more."
         const val CONTROL_CAPACITY = 16
         const val MAX_ERASURE_RECEIPTS = 20
         /** Requests of 50 summaries per snapshot; more load when asked. */

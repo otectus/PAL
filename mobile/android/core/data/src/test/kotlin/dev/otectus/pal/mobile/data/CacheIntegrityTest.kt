@@ -35,4 +35,9 @@ class CacheIntegrityTest {
         assertTrue("an epoch change is ignored where the snapshot itself sets it", fence.holds(state.copy(cacheEpoch = "e2"), 3, epoch = false))
         assertFalse("forgotten or re-paired", fence.holds(state.copy(desktop = null), 3))
     }
+
+    @Test fun encryptionFramingAccountingMatchesVersionedAesGcmOverhead() {
+        assertEquals(29L, SecureStore.ENCRYPTION_FRAMING_BYTES)
+        assertEquals(129L, SecureStore.encryptedSize(100))
+    }
 }

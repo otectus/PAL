@@ -11,8 +11,11 @@ import { isolation } from '../broker/execution/runner.ts';
 import { call, until, workbenchFixture } from './fixtures/workbench.ts';
 
 const status = await isolation();
-const opts = { skip: status.available ? false : `isolation unavailable here: ${status.problem}` };
+const requireIsolation = process.env.PAL_REQUIRE_ISOLATION === '1';
+const skipReason = status.available ? false : `isolation unavailable here: ${status.problem}`;
+const opts = { skip: requireIsolation ? false : skipReason };
 async function lab(t: any, steps?: any[], contextWindow?: number) {
+  if (requireIsolation && skipReason) assert.fail(`Required Code Lab isolation unavailable: ${skipReason}`);
   const f = await workbenchFixture(t, steps, {contextWindow});
   await f.core.updateSettings({ workbench: { codeLab: { enabled: true } } });
   const session = await f.core.create({ provider: 'ollama', model: 'text-tools:latest', cwd: f.project, capabilities: { analysis: true, images: true } });
@@ -25,6 +28,7 @@ async function input(f: any, sessionId: string, name: string, text: string) {
 const ran = async (f: any, sessionId: string) => { await until(() => f.core.workbench.operations.list(sessionId).some((op: any) => ['completed', 'failed', 'cancelled', 'interrupted'].includes(op.state)), 30000); return f.core.workbench.operations.list(sessionId)[0]; };
 
 test('Code Lab is off until the user turns it on, and refuses to run unconfined', opts, async t => {
+  if (requireIsolation && skipReason) assert.fail(`Required Code Lab isolation unavailable: ${skipReason}`);
   const f = await workbenchFixture(t);
   const session = await f.core.create({ provider: 'ollama', model: 'text-tools:latest', cwd: f.project, capabilities: { analysis: true } });
   await assert.rejects(f.core.workbench.execution.run(session.id, { code: 'print(1)', origin: 'user', approval: 'user' }), /turned off/);
@@ -119,6 +123,7 @@ test('a Code Lab output import failure completes the operation with an error', o
 });
 
 test('closing PAL during a Code Lab run stops it and still records the run as interrupted', opts, async t => {
+  if (requireIsolation && skipReason) assert.fail(`Required Code Lab isolation unavailable: ${skipReason}`);
   const f = await workbenchFixture(t);
   const { session } = await f.session(null as any);
   await f.core.updateSettings({ workbench: { codeLab: { enabled: true } } });

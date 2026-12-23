@@ -211,3 +211,769 @@ test('A08 beyond this computer it speaks TLS with the desktop’s own certificat
   // A port that is taken is said, and tried again later.
   const taken = net.createServer(); const port = await free(); await new Promise<void>(done => taken.listen(port, '127.0.0.1', done)); t.after(() => taken.close()); const blocked = await f.local('remote.browserConfigure', { port }); assert.match(blocked.problem, /already in use/); assert.deepEqual(blocked.listening, []);
 });
+
+// ---------------------------------------------------------------------------
+// PAL-004, PAL-005, PAL-006, PAL-007, PAL-019, PAL-020, PAL-021, PAL-032
+// In-process browser VM harness executing the real broker/remote/browser/app.js
+// ---------------------------------------------------------------------------
+const appSource = await readFile(new URL('../broker/remote/browser/app.js', import.meta.url), 'utf8');
+const wordsFixture = JSON.parse(await readFile(new URL('../protocol/mobile/v1/sas-words.json', import.meta.url), 'utf8'));
+
+class FakeNode {
+  tagName: string;
+  id = '';
+  className = '';
+  textContent = '';
+  value = '';
+  hidden = false;
+  disabled = false;
+  open = false;
+  type = '';
+  dataset: Record<string, string> = {};
+  attrs: Record<string, string> = {};
+  children: FakeNode[] = [];
+  parentNode: FakeNode | null = null;
+  scrollTop = 0;
+  clientHeight = 200;
+  offsetHeight = 50;
+  onclick: any = null;
+  onsubmit: any = null;
+  oninput: any = null;
+  onkeydown: any = null;
+  oncancel: any = null;
+  doc: FakeDocument;
+  constructor(doc: FakeDocument, tag: string) { this.doc = doc; this.tagName = tag.toUpperCase(); }
+  get firstChild() { return this.children[0] || null; }
+  get nextSibling(): FakeNode | null {
+    if (!this.parentNode) return null;
+    const idx = this.parentNode.children.indexOf(this);
+    return idx >= 0 && idx + 1 < this.parentNode.children.length ? this.parentNode.children[idx + 1] : null;
+  }
+  get scrollHeight() { return this.children.reduce((acc, c) => acc + c.offsetHeight, 0); }
+  get offsetTop() {
+    if (!this.parentNode) return 0;
+    let top = 0;
+    for (const c of this.parentNode.children) { if (c === this) return top; top += c.offsetHeight; }
+    return top;
+  }
+  setAttribute(k: string, v: string) { this.attrs[k] = String(v); }
+  getAttribute(k: string) { return this.attrs[k] ?? null; }
+  append(...nodes: FakeNode[]) {
+    for (const n of nodes) {
+      if (n.parentNode) n.remove();
+      n.parentNode = this;
+      this.children.push(n);
+    }
+  }
+  insertBefore(node: FakeNode, ref: FakeNode | null) {
+    if (node.parentNode) node.remove();
+    node.parentNode = this;
+    if (!ref) { this.children.push(node); return node; }
+    const idx = this.children.indexOf(ref);
+    if (idx < 0) this.children.push(node); else this.children.splice(idx, 0, node);
+    return node;
+  }
+  remove() {
+    if (!this.parentNode) return;
+    const idx = this.parentNode.children.indexOf(this);
+    if (idx >= 0) this.parentNode.children.splice(idx, 1);
+    this.parentNode = null;
+  }
+  replaceChildren(...nodes: FakeNode[]) {
+    for (const c of this.children) c.parentNode = null;
+    this.children = [];
+    this.append(...nodes);
+  }
+  contains(target: FakeNode | null): boolean {
+    let cur = target;
+    while (cur) { if (cur === this) return true; cur = cur.parentNode; }
+    return false;
+  }
+  querySelector(sel: string): FakeNode | null {
+    const tag = sel.toUpperCase();
+    for (const c of this.children) {
+      if (c.tagName === tag) return c;
+      const found = c.querySelector(sel);
+      if (found) return found;
+    }
+    return null;
+  }
+  focus() { this.doc.activeElement = this; }
+  showModal() { this.open = true; }
+  close() { this.open = false; }
+  requestSubmit() { if (this.onsubmit) return this.onsubmit({ preventDefault() {} }); }
+  click() { if (!this.disabled && this.onclick) return this.onclick({ preventDefault() {} }); }
+  allText(): string { return (this.textContent || '') + this.children.map(c => c.allText()).join(' '); }
+}
+
+class FakeDocument {
+  elements = new Map<string, FakeNode>();
+  activeElement: FakeNode | null = null;
+  closeButtons: FakeNode[] = [];
+  constructor() {
+    const ids = [
+      'brand', 'status', 'showApprovals', 'showAccess', 'pair', 'pairTitle', 'pairForm', 'code', 'name', 'pairSubmit', 'pairError',
+      'compare', 'compareTitle', 'sas', 'pairAccess', 'pairCancel', 'workspace', 'filter', 'sessions', 'more', 'main', 'heading',
+      'back', 'title', 'about', 'stop', 'quotaWait', 'quotaWaitText', 'cancelWait', 'commandBanner', 'commandBannerText',
+      'recheckCommand', 'dismissCommand', 'earlier', 'historyStatus', 'messages', 'liveStatus', 'notice', 'composer', 'text',
+      'send', 'readonly', 'approvals', 'approvalList', 'access', 'accessList', 'accessProblem', 'forget', 'confirm', 'confirmTitle',
+      'confirmBody', 'confirmYes', 'confirmNo',
+    ];
+    for (const id of ids) {
+      const node = new FakeNode(this, id === 'messages' ? 'ol' : id === 'sessions' ? 'ul' : id === 'text' ? 'textarea' : ['approvals', 'access', 'confirm'].includes(id) ? 'dialog' : 'div');
+      node.id = id;
+      this.elements.set(id, node);
+    }
+    for (const target of ['approvals', 'access']) {
+      const btn = new FakeNode(this, 'button');
+      btn.dataset.close = target;
+      this.closeButtons.push(btn);
+    }
+  }
+  getElementById(id: string) { return this.elements.get(id) || null; }
+  createElement(tag: string) { return new FakeNode(this, tag); }
+  querySelectorAll(sel: string) { return sel === '[data-close]' ? this.closeButtons : []; }
+}
+
+class FakeWebSocket {
+  url: string;
+  protocol: string;
+  sent: any[] = [];
+  closed = false;
+  onopen: any = null;
+  onmessage: any = null;
+  onerror: any = null;
+  onclose: any = null;
+  sendError: Error | null = null;
+  onSend?: (raw: string, parsed: any, ws: FakeWebSocket) => void;
+  constructor(url: string, protocol: string, onSend?: (raw: string, parsed: any, ws: FakeWebSocket) => void) {
+    this.url = url; this.protocol = protocol; this.onSend = onSend;
+  }
+  send(data: string) {
+    if (this.sendError) throw this.sendError;
+    const parsed = JSON.parse(data);
+    this.sent.push(parsed);
+    this.onSend?.(data, parsed, this);
+  }
+  emitOpen() { this.onopen?.({}); }
+  emitFrame(frame: any) { this.onmessage?.({ data: typeof frame === 'string' ? frame : JSON.stringify(frame) }); }
+  emitBinary() { this.onmessage?.({ data: new Uint8Array([1, 2, 3]) }); }
+  emitClose(code = 1000, reason = '') { if (this.closed) return; this.closed = true; this.onclose?.({ code, reason }); }
+  emitError() { this.onerror?.({}); }
+  close(code = 1000, reason = '') { this.emitClose(code, reason); }
+}
+
+async function mountBrowserApp(opts: {
+  initialIdentity?: any;
+  failDropIdentity?: boolean;
+  failSaveIdentity?: boolean;
+  fetchHandler?: (url: string) => Promise<{ ok: boolean; json: () => Promise<any> }>;
+  onSocketCreated?: (ws: FakeWebSocket, index: number) => void;
+  onSend?: (raw: string, parsed: any, ws: FakeWebSocket) => void;
+} = {}) {
+  const doc = new FakeDocument();
+  let storedIdentity: any = opts.initialIdentity;
+  const sockets: FakeWebSocket[] = [];
+  const listeners = new Map<string, Function[]>();
+  const timers = new Set<any>();
+  const rafQueue: (() => void)[] = [];
+  let rafId = 1;
+
+  const indexedDB = {
+    open() {
+      const req: any = { result: null, onupgradeneeded: null, onsuccess: null, onerror: null };
+      const db = {
+        createObjectStore() {},
+        close() {},
+        transaction(_name: string, _mode: string) {
+          const tx: any = { oncomplete: null, onerror: null, error: null };
+          return Object.assign(tx, {
+            objectStore() {
+              return {
+                get() { const r = { result: storedIdentity }; queueMicrotask(() => tx.oncomplete?.()); return r; },
+                put(v: any) {
+                  const r = { result: undefined };
+                  queueMicrotask(() => {
+                    if (opts.failSaveIdentity) { tx.error = new Error('QuotaExceededError'); tx.onerror?.(); }
+                    else { storedIdentity = v; tx.oncomplete?.(); }
+                  });
+                  return r;
+                },
+                delete() {
+                  const r = { result: undefined };
+                  queueMicrotask(() => {
+                    if (opts.failDropIdentity) { tx.error = new Error('IDBDeleteError'); tx.onerror?.(); }
+                    else { storedIdentity = undefined; tx.oncomplete?.(); }
+                  });
+                  return r;
+                },
+              };
+            },
+          });
+        },
+      };
+      req.result = db;
+      queueMicrotask(() => req.onsuccess?.());
+      return req;
+    },
+  };
+
+  class HarnessWebSocket extends FakeWebSocket {
+    constructor(url: string, protocol: string) {
+      super(url, protocol, opts.onSend);
+      const index = sockets.length;
+      sockets.push(this);
+      opts.onSocketCreated?.(this, index);
+    }
+  }
+
+  const trackedSetTimeout = (fn: any, ms?: number) => { const h = setTimeout(() => { timers.delete(h); fn(); }, ms); timers.add(h); return h; };
+  const trackedClearTimeout = (h: any) => { timers.delete(h); clearTimeout(h); };
+  const raf = (fn: () => void) => { rafQueue.push(fn); return rafId++; };
+  const cancelRaf = () => { rafQueue.length = 0; };
+  const flushRaf = () => { while (rafQueue.length) rafQueue.shift()!(); };
+  const addEventListener = (name: string, fn: Function) => { const arr = listeners.get(name) || []; arr.push(fn); listeners.set(name, arr); };
+  const fireEvent = (name: string) => { for (const fn of listeners.get(name) || []) fn(); };
+  const fetchFn = opts.fetchHandler || (async (url: string) => {
+    assert.equal(url, '/words.json');
+    return { ok: true, json: async () => wordsFixture };
+  });
+
+  const body = appSource.replace(/^import \{[^}]+\} from '\/protocol\.js';\s*/m, '') + '\nreturn { state, open, pair, sync, choose, request, forgotten, compareRevision, drawMessages };';
+  const fakeGlobal = { crypto: webcrypto, indexedDB };
+  const runner = new Function(
+    'base64', 'canonical', 'derSignature', 'digest', 'pairingCode', 'random', 'sha256',
+    'document', 'location', 'navigator', 'crypto', 'indexedDB', 'WebSocket', 'fetch',
+    'addEventListener', 'setTimeout', 'clearTimeout', 'requestAnimationFrame', 'cancelAnimationFrame', 'globalThis',
+    body,
+  );
+  const exports = runner(
+    page.base64, page.canonical, page.derSignature, page.digest, page.pairingCode, page.random, page.sha256,
+    doc, { protocol: 'http:', host: '127.0.0.1:1' }, { userAgent: 'Chrome' }, webcrypto, indexedDB,
+    HarnessWebSocket, fetchFn, addEventListener, trackedSetTimeout, trackedClearTimeout, raf, cancelRaf, fakeGlobal,
+  );
+  const cleanup = () => { for (const h of [...timers]) clearTimeout(h); timers.clear(); };
+  await new Promise(done => setTimeout(done, 15));
+  const { state, open, pair, sync, choose, request, forgotten, compareRevision, drawMessages } = exports as Record<string, any>;
+  return {
+    doc, sockets, fireEvent, flushRaf, cleanup,
+    getIdentity: () => storedIdentity,
+    setFailDrop: (v: boolean) => { opts.failDropIdentity = v; },
+    $: (id: string) => doc.getElementById(id)!,
+    state, open, pair, sync, choose, request, forgotten, compareRevision, drawMessages,
+  };
+}
+
+async function makeBrowserIdentity(deviceId = randomUUID(), desktopId = randomUUID()) {
+  const connection = await webcrypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);
+  const action = await webcrypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);
+  return { deviceId, desktopId, desktop: 'TestDesk', name: 'TestBrowser', connection: connection.privateKey, action: action.privateKey };
+}
+
+async function connectAndWelcome(ws: FakeWebSocket, extraWelcome: any = {}) {
+  ws.emitOpen();
+  await until(() => typeof ws.onmessage === 'function');
+  ws.emitFrame({
+    v: 1, type: 'auth.challenge', challengeId: 'ch-1', serverNonce: 'n-1', epoch: 1,
+    audience: 'browser', expiresAt: Date.now() + 60_000,
+  });
+  await until(() => ws.sent.some(m => m.type === 'auth'));
+  ws.emitFrame({
+    v: 1, type: 'welcome', role: 'limited', scopeVersion: '1', epoch: 1, authSessionId: 'auth-1',
+    operations: ['sync.open', 'sessions.batch', 'sessions.list', 'sessions.get', 'sessions.messages', 'sessions.messagePart', 'sessions.send', 'sessions.stop', 'sessions.read', 'approvals.list', 'approvals.answer', 'commands.challenge', 'commands.status', 'devices.self', 'devices.selfRevoke'],
+    ...extraWelcome,
+  });
+}
+
+test('T09 (PAL-006/PAL-019) pairing handles delayed words with immediate confirmation, bad frames, reconnect races, SCOPE_CHANGED, revoke and offline forget', async t => {
+  // 1) Delayed /words.json with immediate pair.confirmed does not hang pairing.
+  let releaseWords!: () => void;
+  const wordsReady = new Promise<void>(done => { releaseWords = done; });
+  const h1 = await mountBrowserApp({
+    fetchHandler: async () => { await wordsReady; return { ok: true, json: async () => wordsFixture }; },
+    onSocketCreated(ws) { queueMicrotask(() => ws.emitOpen()); },
+    onSend(_raw, msg, ws) {
+      if (msg.type === 'browser.offer') {
+        ws.emitFrame({ v: 1, type: 'browser.offer', offer: { v: 1, pairingId: 'p1', desktopId: 'd1', name: 'Desk', role: 'limited', nonce: 'n1', expiresAt: Date.now() + 60_000 } });
+      } else if (msg.type === 'browser.pair') {
+        // Send pair.received AND immediate pair.confirmed while /words.json is still blocked!
+        ws.emitFrame({ v: 1, type: 'pair.received' });
+        ws.emitFrame({ v: 1, type: 'pair.confirmed' });
+      }
+    },
+  });
+  t.after(h1.cleanup);
+  const pairingPromise = h1.pair('ABCDE-FGHIJ', 'Laptop');
+  await new Promise(done => setTimeout(done, 40));
+  releaseWords();
+  const pairedId = await pairingPromise;
+  assert.equal(pairedId.desktopId, 'd1');
+  assert.equal(h1.getIdentity().deviceId, pairedId.deviceId);
+
+  // 2) Bad JSON / unexpected close during pairing fails cleanly without unhandled rejection.
+  const h2 = await mountBrowserApp({
+    onSocketCreated(ws) { queueMicrotask(() => ws.emitOpen()); },
+    onSend(_raw, msg, ws) { if (msg.type === 'browser.offer') ws.emitFrame('{not-json'); },
+  });
+  t.after(h2.cleanup);
+  await assert.rejects(h2.pair('ABCDE-FGHIJ', 'Laptop'), /invalid pairing data/);
+
+  // 3) Reconnect race: online event cancels old retry timer, older attempt finishing last is ignored.
+  const identity = await makeBrowserIdentity();
+  const h3 = await mountBrowserApp({ initialIdentity: identity });
+  t.after(h3.cleanup);
+  await until(() => h3.sockets.length === 1);
+  const firstSock = h3.sockets[0];
+  firstSock.emitOpen();
+  await until(() => typeof firstSock.onclose === 'function' && h3.state.socket === firstSock);
+  firstSock.emitClose(1006, ''); // schedules retry timer
+  assert.ok(h3.state.retryTimer !== undefined);
+  h3.fireEvent('online'); // cancels retry timer and opens attempt #2
+  await until(() => h3.sockets.length === 2);
+  assert.equal(h3.state.retryTimer, undefined);
+  const secondSock = h3.sockets[1];
+  // A third open() supersedes secondSock before secondSock opens; late open on secondSock must close it!
+  const thirdPromise = h3.open();
+  await until(() => h3.sockets.length === 3);
+  const thirdSock = h3.sockets[2];
+  secondSock.emitOpen(); // older attempt finishes last -> ignored & closed
+  await until(() => secondSock.closed);
+  assert.equal(secondSock.closed, true);
+  assert.equal(h3.state.socket, undefined);
+  await connectAndWelcome(thirdSock);
+  await thirdPromise;
+  assert.equal(h3.state.socket, thirdSock);
+
+  // 4) Complete sync, open dialogs + pending request, then SCOPE_CHANGED clears private views immediately.
+  await until(() => thirdSock.sent.some(m => m.method === 'sync.open'));
+  const syncReq = thirdSock.sent.find(m => m.method === 'sync.open');
+  thirdSock.emitFrame({
+    v: 1, type: 'response', id: syncReq.id, result: {
+      cacheEpoch: 'e1', sessionIds: ['s1'], total: 1,
+      sessions: [{ id: 's1', title: 'Secret Chat', provider: 'codex', status: 'idle', canSend: true, draft: '', draftRevision: '0', configRevision: '0' }],
+      approvals: [{ id: 'a1', sessionId: 's1', title: 'Run?', detail: 'ls', revision: '1', digest: 'd', choices: ['allow', 'deny'], canAnswer: true }],
+      projects: [{ id: 'p1', name: 'Proj' }], providers: {},
+    },
+  });
+  await until(() => h3.$('sessions').children.length === 1);
+  h3.$('approvals').showModal();
+  h3.$('access').showModal();
+  const pendingReq = h3.request('devices.self');
+  thirdSock.emitClose(4003, 'SCOPE_CHANGED');
+  await assert.rejects(pendingReq, /connection ended/);
+  assert.equal(h3.$('sessions').children.length, 0, 'SCOPE_CHANGED hides private sessions immediately');
+  assert.equal(h3.$('approvals').open, false, 'dialogs closed on SCOPE_CHANGED');
+  assert.equal(h3.$('workspace').hidden, true);
+  assert.ok(h3.state.identity, 'SCOPE_CHANGED preserves pairing for authenticated refresh');
+
+  // 5) Revoke with open dialogs + pending request leaves zero private DOM, zero waiters, and reports local/remote forget separately.
+  h3.fireEvent('online');
+  await until(() => h3.sockets.length === 4);
+  const fourthSock = h3.sockets[3];
+  await connectAndWelcome(fourthSock, { scopeVersion: '2' });
+  await until(() => fourthSock.sent.some(m => m.method === 'sync.open'));
+  const sync2 = fourthSock.sent.find(m => m.method === 'sync.open');
+  fourthSock.emitFrame({
+    v: 1, type: 'response', id: sync2.id, result: {
+      cacheEpoch: 'e1', sessionIds: ['s1'], total: 1,
+      sessions: [{ id: 's1', title: 'Secret Chat', provider: 'codex', status: 'idle', canSend: true, draft: '', draftRevision: '0', configRevision: '0' }],
+      approvals: [], projects: [], providers: {},
+    },
+  });
+  await until(() => h3.$('sessions').children.length === 1);
+  h3.$('text').value = 'Unsent secret draft';
+  h3.$('text').oninput();
+  h3.$('confirm').showModal();
+  const reqBeforeRevoke = h3.request('devices.self');
+  fourthSock.emitClose(4003, 'AUTH_REVOKED');
+  await assert.rejects(reqBeforeRevoke, /no longer paired/);
+  await until(() => h3.getIdentity() === undefined);
+  assert.equal(h3.state.pending.size, 0);
+  assert.equal(h3.$('sessions').children.length, 0);
+  assert.equal(h3.$('messages').children.length, 0);
+  assert.equal(h3.$('text').value, '');
+  assert.equal(h3.$('confirm').open, false);
+  assert.equal(h3.state.editors.size, 0);
+  assert.equal(h3.state.wanted, false);
+
+  // Offline forget reports local deletion succeeded while remote could not be notified.
+  const id4 = await makeBrowserIdentity();
+  const h4 = await mountBrowserApp({ initialIdentity: id4 });
+  t.after(h4.cleanup);
+  await until(() => h4.sockets.length === 1);
+  h4.sockets[0].emitClose(1006, ''); // offline
+  const resOffline = await h4.forgotten('', { remoteStatus: 'failed' });
+  assert.equal(resOffline.localDeleted, true);
+  assert.match(h4.$('pairError').textContent, /Local browser keys were removed, but the desktop could not be notified remotely/);
+  // Local deletion failure also reported clearly.
+  h4.setFailDrop(true);
+  const resLocalFail = await h4.forgotten('', { remoteStatus: 'ok' });
+  assert.equal(resLocalFail.localDeleted, false);
+  assert.match(h4.$('pairError').textContent, /local browser storage could not be cleared/);
+});
+
+test('T10 (PAL-004/PAL-020) browser catalog loads all 60 sessions via sessions.batch, stops no-progress legacy offsets, guards A-B-A races, decimal revisions and expansion', async t => {
+  const identity = await makeBrowserIdentity();
+  const sessions60 = Array.from({ length: 60 }, (_, i) => ({
+    id: `s-${String(i).padStart(2, '0')}`, title: `Chat ${i}`, provider: 'codex', status: 'idle', canSend: true, draft: '', draftRevision: '0', configRevision: '0',
+  }));
+  const allIds = sessions60.map(s => s.id);
+  const h = await mountBrowserApp({ initialIdentity: identity });
+  t.after(h.cleanup);
+  await until(() => h.sockets.length === 1);
+  const ws = h.sockets[0];
+  await connectAndWelcome(ws);
+  await until(() => ws.sent.some(m => m.method === 'sync.open'));
+  const initialSync = ws.sent.find(m => m.method === 'sync.open');
+  // Initial snapshot returns first 49 plus selected index 55 (50 total, missing indices 49..54 and 56..59).
+  ws.emitFrame({
+    v: 1, type: 'response', id: initialSync.id, result: {
+      cacheEpoch: 'e1', sessionIds: allIds, total: 60,
+      sessions: [...sessions60.slice(0, 49), sessions60[55]],
+      nextSessionOffset: 49, approvals: [], projects: [], providers: {},
+    },
+  });
+  await until(() => h.$('sessions').children.length === 50);
+  assert.equal(h.$('more').hidden, false);
+
+  // Press More: must use sessions.batch for the exact missing IDs including index 50!
+  const moreClick = h.$('more').click();
+  await until(() => ws.sent.some(m => m.method === 'sessions.batch'));
+  const batchReq = ws.sent.find(m => m.method === 'sessions.batch');
+  assert.ok(batchReq.params.sessionIds.includes('s-49'));
+  assert.ok(batchReq.params.sessionIds.includes('s-50'));
+  assert.ok(!batchReq.params.sessionIds.includes('s-55'));
+  ws.emitFrame({
+    v: 1, type: 'response', id: batchReq.id, result: {
+      items: batchReq.params.sessionIds.map((id: string) => sessions60.find(s => s.id === id)),
+      missing: [],
+    },
+  });
+  await moreClick;
+  assert.equal(h.state.sessions.length, 60);
+  assert.deepEqual(h.state.sessions.map((s: any) => s.id), allIds, 'all 60 sessions in authoritative order including index 50');
+  assert.equal(h.$('more').hidden, true);
+
+  // A-B-A race: select A (slow), select B (fast), select A again (fresh). Old A reply must NOT overwrite!
+  const pA1 = h.choose('s-00');
+  await until(() => ws.sent.filter(m => m.method === 'sessions.messages').length === 1);
+  const reqA1 = ws.sent.filter(m => m.method === 'sessions.messages')[0];
+  assert.equal(h.$('messages').children.length, 0, 'clears old rows immediately');
+  assert.equal(h.$('historyStatus').hidden, false, 'shows loading state');
+
+  const pB = h.choose('s-01');
+  await until(() => ws.sent.filter(m => m.method === 'sessions.messages').length === 2);
+  const reqB = ws.sent.filter(m => m.method === 'sessions.messages')[1];
+  ws.emitFrame({ v: 1, type: 'response', id: reqB.id, result: { items: [{ id: 'mb', sessionId: 's-01', role: 'assistant', text: 'Body B', revision: '1', time: 1 }], before: null } });
+  await pB;
+  assert.equal(h.$('title').textContent, 'Chat 1');
+  assert.match(h.$('messages').allText(), /Body B/);
+
+  const pA2 = h.choose('s-00');
+  await until(() => ws.sent.filter(m => m.method === 'sessions.messages').length === 3);
+  const reqA2 = ws.sent.filter(m => m.method === 'sessions.messages')[2];
+  // Deliver OLD A1 response first -> must be ignored because selectionGen advanced!
+  ws.emitFrame({ v: 1, type: 'response', id: reqA1.id, result: { items: [{ id: 'ma-old', sessionId: 's-00', role: 'assistant', text: 'STALE A1', revision: '1', time: 1 }], before: null } });
+  await pA1;
+  assert.equal(h.$('messages').children.length, 0, 'stale A1 response ignored after A-B-A');
+
+  // Deliver live revision-2 push (huge decimal revision > 2^53), then older revision-1 page -> rev 2 survives!
+  const revNew = '9007199254740995', revOld = '9007199254740994';
+  assert.equal(h.compareRevision(revNew, revOld), 1);
+  ws.emitFrame({ v: 1, type: 'event', name: 'message.upsert', data: { id: 'm1', sessionId: 's-00', role: 'assistant', text: 'Newer Rev 2', revision: revNew, time: 2 } });
+  h.flushRaf();
+  ws.emitFrame({ v: 1, type: 'response', id: reqA2.id, result: { items: [{ id: 'm1', sessionId: 's-00', role: 'assistant', text: 'Stale Rev 1', revision: revOld, time: 2, contentTruncated: true, textParts: { count: 2 } }], before: null } });
+  await pA2;
+  assert.equal(h.state.messages.get('m1').text, 'Newer Rev 2', 'older page never rolls back newer decimal revision');
+
+  // Expansion: verify revision/part/count and abort cleanly if session changes mid-expansion.
+  ws.emitFrame({ v: 1, type: 'event', name: 'message.upsert', data: { id: 'm2', sessionId: 's-00', role: 'assistant', text: 'Part 0...', revision: '5', time: 3, contentTruncated: true, textParts: { count: 2 } } });
+  h.flushRaf();
+  const rowM2 = h.state.messageNodes.get('m2');
+  const expandBtn = rowM2.querySelector('button');
+  assert.ok(expandBtn);
+  expandBtn.click();
+  await until(() => ws.sent.some(m => m.method === 'sessions.messagePart'));
+  const part0 = ws.sent.find(m => m.method === 'sessions.messagePart');
+  // Switch away while expansion is in flight -> late part must not corrupt new session.
+  const pSwitch = h.choose('s-01');
+  ws.emitFrame({ v: 1, type: 'response', id: part0.id, result: { messageId: 'm2', revision: '5', part: 0, count: 2, content: 'Full 0' } });
+  await until(() => ws.sent.filter(m => m.method === 'sessions.messages').length === 4);
+  ws.emitFrame({ v: 1, type: 'response', id: ws.sent.filter(m => m.method === 'sessions.messages')[3].id, result: { items: [], before: null } });
+  await pSwitch;
+  assert.equal(h.state.messages.has('m2'), false);
+
+  // Legacy offset fallback with no-progress guard.
+  h.state.operations.delete('sessions.batch');
+  h.state.nextSessionOffset = 50;
+  const legacyMore = h.$('more').click();
+  await until(() => ws.sent.some(m => m.method === 'sessions.list'));
+  const listReq = ws.sent.find(m => m.method === 'sessions.list');
+  assert.equal(listReq.params.offset, 50);
+  // Server returns non-advancing nextOffset 50 -> client stops cleanly and hides More.
+  ws.emitFrame({ v: 1, type: 'response', id: listReq.id, result: { items: [], nextOffset: 50, total: 60 } });
+  await legacyMore;
+  assert.equal(h.state.nextSessionOffset, null);
+  assert.equal(h.$('more').hidden, true);
+});
+
+test('T11 & T12 (PAL-005/PAL-007) browser isolates editors, enforces conflict/attachment review, tracks uncertain commands via commands.status and keeps notices across redraws', async t => {
+  const identity = await makeBrowserIdentity();
+  const h = await mountBrowserApp({ initialIdentity: identity });
+  t.after(h.cleanup);
+  await until(() => h.sockets.length === 1);
+  const ws = h.sockets[0];
+  await connectAndWelcome(ws);
+  await until(() => ws.sent.some(m => m.method === 'sync.open'));
+  ws.emitFrame({
+    v: 1, type: 'response', id: ws.sent.find(m => m.method === 'sync.open').id, result: {
+      cacheEpoch: 'e1', sessionIds: ['sa', 'sb'], total: 2,
+      sessions: [
+        { id: 'sa', title: 'Session A', provider: 'codex', status: 'idle', canSend: true, draft: '', draftRevision: '1', configRevision: '1' },
+        { id: 'sb', title: 'Session B', provider: 'codex', status: 'idle', canSend: true, draft: '', draftRevision: '0', configRevision: '0' },
+      ],
+      approvals: [], projects: [], providers: {},
+    },
+  });
+  await until(() => h.$('sessions').children.length === 2);
+
+  // Select A, type draft, switch to B -> B editor is empty; return to A -> A draft restored!
+  const cA = h.choose('sa');
+  await until(() => ws.sent.filter(m => m.method === 'sessions.messages').length === 1);
+  ws.emitFrame({ v: 1, type: 'response', id: ws.sent.filter(m => m.method === 'sessions.messages')[0].id, result: { items: [], before: null } });
+  await cA;
+  h.$('text').value = 'Draft for A';
+  h.$('text').oninput();
+
+  const cB = h.choose('sb');
+  await until(() => ws.sent.filter(m => m.method === 'sessions.messages').length === 2);
+  ws.emitFrame({ v: 1, type: 'response', id: ws.sent.filter(m => m.method === 'sessions.messages')[1].id, result: { items: [], before: null } });
+  await cB;
+  assert.equal(h.$('text').value, '', 'draft from A never crosses into B');
+
+  const cA2 = h.choose('sa');
+  await until(() => ws.sent.filter(m => m.method === 'sessions.messages').length === 3);
+  ws.emitFrame({ v: 1, type: 'response', id: ws.sent.filter(m => m.method === 'sessions.messages')[2].id, result: { items: [], before: null } });
+  await cA2;
+  assert.equal(h.$('text').value, 'Draft for A', 'A draft restored on return');
+
+  // 1) Desktop attachment / excluded draft blocks browser send with visible notice that survives drawConversation().
+  const subAttach = h.$('composer').requestSubmit();
+  await until(() => ws.sent.filter(m => m.method === 'sessions.get').length === 1);
+  ws.emitFrame({
+    v: 1, type: 'response', id: ws.sent.filter(m => m.method === 'sessions.get')[0].id,
+    result: { id: 'sa', canSend: true, draftIncluded: false, draftAttachmentCount: 1, draftRevision: '2', configRevision: '1' },
+  });
+  await subAttach;
+  assert.equal(h.$('notice').hidden, false, 'notice remains visible after finally drawConversation()');
+  assert.match(h.$('notice').textContent, /attachments or excluded content/);
+  assert.equal(ws.sent.filter(m => m.method === 'sessions.send').length, 0);
+
+  // 2) Differing nonempty desktop draft opens review dialog; cancelling sends nothing.
+  const subConflict = h.$('composer').requestSubmit();
+  await until(() => ws.sent.filter(m => m.method === 'sessions.get').length === 2);
+  ws.emitFrame({
+    v: 1, type: 'response', id: ws.sent.filter(m => m.method === 'sessions.get')[1].id,
+    result: { id: 'sa', canSend: true, draftIncluded: true, draft: 'Desktop unsent draft', draftAttachmentCount: 0, draftRevision: '3', configRevision: '1' },
+  });
+  await until(() => h.$('confirm').open);
+  assert.match(h.$('confirmBody').textContent, /Desktop unsent draft/);
+  assert.match(h.$('confirmBody').textContent, /Draft for A/);
+  h.$('confirmNo').click();
+  await subConflict;
+  assert.equal(ws.sent.filter(m => m.method === 'sessions.send').length, 0);
+
+  // 3) Challenge failure BEFORE dispatch does NOT create an uncertain command ledger entry.
+  const subChallFail = h.$('composer').requestSubmit();
+  await until(() => ws.sent.filter(m => m.method === 'sessions.get').length === 3);
+  ws.emitFrame({
+    v: 1, type: 'response', id: ws.sent.filter(m => m.method === 'sessions.get')[2].id,
+    result: { id: 'sa', canSend: true, draftIncluded: true, draft: '', draftAttachmentCount: 0, draftRevision: '1', configRevision: '1' },
+  });
+  await until(() => ws.sent.filter(m => m.method === 'commands.challenge').length === 1);
+  ws.emitFrame({
+    v: 1, type: 'response', id: ws.sent.filter(m => m.method === 'commands.challenge')[0].id,
+    error: { code: 'SCOPE_DENIED', message: 'Challenge refused' },
+  });
+  await subChallFail;
+  assert.equal(h.state.commands.size, 0, 'pre-dispatch challenge failure leaves no uncertain command');
+  assert.match(h.$('notice').textContent, /Challenge refused/);
+
+  // 4) Dispatched send + follow-up typed during flight + disconnect -> reconnect reconciles ORIGINAL commandId via commands.status, preserving follow-up text!
+  const subLive = h.$('composer').requestSubmit();
+  await until(() => ws.sent.filter(m => m.method === 'sessions.get').length === 4);
+  ws.emitFrame({
+    v: 1, type: 'response', id: ws.sent.filter(m => m.method === 'sessions.get')[3].id,
+    result: { id: 'sa', canSend: true, draftIncluded: true, draft: '', draftAttachmentCount: 0, draftRevision: '1', configRevision: '1' },
+  });
+  await until(() => ws.sent.filter(m => m.method === 'commands.challenge').length === 2);
+  ws.emitFrame({
+    v: 1, type: 'response', id: ws.sent.filter(m => m.method === 'commands.challenge')[1].id,
+    result: { challengeId: 'ac-1', nonce: 'an-1' },
+  });
+  await until(() => ws.sent.filter(m => m.method === 'sessions.send').length === 1);
+  const sentFrame = ws.sent.filter(m => m.method === 'sessions.send')[0];
+  const origCommandId = sentFrame.commandId;
+  assert.ok(origCommandId);
+  // Duplicate activation while send is pending is blocked!
+  assert.equal(h.$('send').disabled, true);
+  // User types a follow-up while the send is in flight!
+  h.$('text').value = 'Follow-up typed during send';
+  h.$('text').oninput();
+  // Disconnect before reply arrives -> command becomes uncertain, banner shown!
+  ws.emitClose(1006, '');
+  await subLive;
+  assert.equal(h.state.commands.get(origCommandId)?.phase, 'uncertain');
+  assert.equal(h.$('commandBanner').hidden, false);
+
+  // Reconnect: browser automatically queries commands.status with the EXACT original commandId!
+  h.fireEvent('online');
+  await until(() => h.sockets.length === 2);
+  const ws2 = h.sockets[1];
+  await connectAndWelcome(ws2);
+  await until(() => ws2.sent.some(m => m.method === 'sync.open'));
+  ws2.emitFrame({
+    v: 1, type: 'response', id: ws2.sent.find(m => m.method === 'sync.open').id, result: {
+      cacheEpoch: 'e1', sessionIds: ['sa', 'sb'], total: 2,
+      sessions: [
+        { id: 'sa', title: 'Session A', provider: 'codex', status: 'idle', canSend: true, draft: '', draftRevision: '2', configRevision: '1' },
+        { id: 'sb', title: 'Session B', provider: 'codex', status: 'idle', canSend: true, draft: '', draftRevision: '0', configRevision: '0' },
+      ],
+      messages: [], messagesBefore: null, approvals: [], projects: [], providers: {},
+    },
+  });
+  await until(() => ws2.sent.some(m => m.method === 'commands.status'));
+  const statusReq = ws2.sent.find(m => m.method === 'commands.status');
+  assert.equal(statusReq.params.commandId, origCommandId, 'reconciles original commandId without auto-replaying');
+  ws2.emitFrame({ v: 1, type: 'response', id: statusReq.id, result: { status: 'completed' } });
+  await until(() => h.state.commands.size === 0);
+  assert.equal(h.$('text').value, 'Follow-up typed during send', 'follow-up typed during delivery is preserved!');
+  assert.equal(ws2.sent.filter(m => m.method === 'sessions.send').length, 0, 'no duplicate resend');
+});
+
+test('T23 (PAL-021/PAL-032) browser patches message DOM incrementally, preserves focus & prepend anchor, separates liveStatus, attributes delegation/continuation to PAL and exposes quotaWait cancel', async t => {
+  const html = await readFile(new URL('../broker/remote/browser/index.html', import.meta.url), 'utf8');
+  assert.ok(!/<ol[^>]*id="messages"[^>]*aria-live/i.test(html), '#messages must not have aria-live');
+  assert.match(html, /id="liveStatus"[^>]*aria-live="polite"/);
+
+  const identity = await makeBrowserIdentity();
+  const h = await mountBrowserApp({ initialIdentity: identity });
+  t.after(h.cleanup);
+  await until(() => h.sockets.length === 1);
+  const ws = h.sockets[0];
+  await connectAndWelcome(ws);
+  await until(() => ws.sent.some(m => m.method === 'sync.open'));
+  const dueAt = Date.UTC(2026, 11, 23, 15, 30, 0);
+  ws.emitFrame({
+    v: 1, type: 'response', id: ws.sent.find(m => m.method === 'sync.open').id, result: {
+      cacheEpoch: 'e1', sessionIds: ['sq'], total: 1,
+      sessions: [{
+        id: 'sq', title: 'Quota Chat', provider: 'claude', status: 'idle', canSend: true, draft: '', draftRevision: '0', configRevision: '0',
+        quotaWait: { state: 'waiting', dueAt, estimated: true },
+      }],
+      approvals: [], projects: [], providers: {},
+    },
+  });
+  await until(() => h.$('sessions').children.length === 1);
+
+  const cQ = h.choose('sq');
+  await until(() => ws.sent.some(m => m.method === 'sessions.messages'));
+  ws.emitFrame({
+    v: 1, type: 'response', id: ws.sent.find(m => m.method === 'sessions.messages').id,
+    result: {
+      items: [
+        { id: 'm1', sessionId: 'sq', role: 'user', text: 'User prompt', revision: '1', time: 1 },
+        { id: 'm2', sessionId: 'sq', role: 'user', kind: 'delegation', text: 'Worker result', revision: '1', time: 2 },
+        { id: 'm3', sessionId: 'sq', role: 'user', kind: 'continuation', text: 'Automatic resume prompt', revision: '1', time: 3 },
+        { id: 'm4', sessionId: 'sq', role: 'assistant', text: 'Streaming chunk 1', revision: '1', time: 4, contentTruncated: true, textParts: { count: 2 } },
+      ],
+      before: 'cursor-1',
+    },
+  });
+  await cQ;
+
+  // Attribution: personal user -> You, delegation & continuation -> PAL notes (never "You")!
+  const nodeM1 = h.state.messageNodes.get('m1');
+  const nodeM2 = h.state.messageNodes.get('m2');
+  const nodeM3 = h.state.messageNodes.get('m3');
+  const nodeM4 = h.state.messageNodes.get('m4');
+  assert.equal(nodeM1.className, 'mine');
+  assert.match(nodeM1.allText(), /You/);
+  assert.equal(nodeM2.className, 'note');
+  assert.match(nodeM2.allText(), /PAL · Delegated update/);
+  assert.doesNotMatch(nodeM2.allText(), /\bYou\b/);
+  assert.equal(nodeM3.className, 'note');
+  assert.match(nodeM3.allText(), /PAL · Automatic continuation/);
+  assert.doesNotMatch(nodeM3.allText(), /\bYou\b/);
+
+  // Focus a button inside m4, push tail update to m5 -> unrelated rows keep EXACT DOM identity and focus stays!
+  const expandBtn = nodeM4.querySelector('button');
+  expandBtn.focus();
+  assert.equal(h.doc.activeElement, expandBtn);
+  ws.emitFrame({ v: 1, type: 'event', name: 'message.upsert', data: { id: 'm5', sessionId: 'sq', role: 'assistant', text: 'Tail 1', revision: '1', time: 5 } });
+  ws.emitFrame({ v: 1, type: 'event', name: 'message.upsert', data: { id: 'm5', sessionId: 'sq', role: 'assistant', text: 'Tail 2', revision: '2', time: 5 } });
+  h.flushRaf();
+  assert.equal(h.state.messageNodes.get('m1'), nodeM1, 'unrelated DOM node preserved');
+  assert.equal(h.state.messageNodes.get('m4'), nodeM4, 'focused row DOM node preserved');
+  assert.equal(h.doc.activeElement, expandBtn, 'focus preserved across tail updates');
+
+  // Scroll anchor preserved on prepend (Earlier messages).
+  h.$('messages').scrollTop = 120; // viewing inside m3 (offsetTop=100, offset=20)
+  const earlierClick = h.$('earlier').click();
+  await until(() => ws.sent.filter(m => m.method === 'sessions.messages').length === 2);
+  ws.emitFrame({
+    v: 1, type: 'response', id: ws.sent.filter(m => m.method === 'sessions.messages')[1].id,
+    result: {
+      items: [
+        { id: 'm0a', sessionId: 'sq', role: 'user', text: 'Older A', revision: '1', time: 0 },
+        { id: 'm0b', sessionId: 'sq', role: 'assistant', text: 'Older B', revision: '1', time: 0 },
+      ],
+      before: null,
+    },
+  });
+  await earlierClick;
+  // Two 50px rows prepended -> m3 is now at offsetTop=200, so scrollTop must be 220 (keeping pixel offset 20)!
+  assert.equal(h.$('messages').scrollTop, 220, 'prepend preserves exact first-visible-row pixel anchor');
+
+  // Quota wait banner shows estimated local time, announces in compact #liveStatus, and cancels once via sessions.stop.
+  assert.equal(h.$('quotaWait').hidden, false);
+  assert.match(h.$('quotaWaitText').textContent, /estimated/);
+  assert.match(h.$('liveStatus').textContent, /Paused at usage limit/);
+  assert.equal(h.$('cancelWait').hidden, false);
+
+  // In 'checking' state cancel is withheld.
+  h.state.sessionById.get('sq').quotaWait = { state: 'checking', dueAt, estimated: false };
+  h.state.sessions[0].quotaWait = { state: 'checking', dueAt, estimated: false };
+  h.drawMessages(false);
+  ws.emitFrame({ v: 1, type: 'event', name: 'message.upsert', data: { id: 'm5', sessionId: 'sq', role: 'assistant', text: 'Tail 2', revision: '2', time: 5 } });
+  // Trigger drawConversation via sync response with checking state:
+  const sCheck = h.sync();
+  await until(() => ws.sent.filter(m => m.method === 'sync.open').length === 2);
+  ws.emitFrame({
+    v: 1, type: 'response', id: ws.sent.filter(m => m.method === 'sync.open')[1].id, result: {
+      cacheEpoch: 'e1', sessionIds: ['sq'], total: 1,
+      sessions: [{ id: 'sq', title: 'Quota Chat', provider: 'claude', status: 'idle', canSend: true, draft: '', draftRevision: '0', configRevision: '0', quotaWait: { state: 'checking', dueAt, estimated: false } }],
+      messages: [], messagesBefore: null, approvals: [], projects: [], providers: {},
+    },
+  });
+  await sCheck;
+  assert.equal(h.$('cancelWait').hidden, true, 'cancellation withheld during checking');
+
+  // Switch back to waiting and cancel once via sessions.stop (double click issues one Stop!).
+  const sWait = h.sync();
+  await until(() => ws.sent.filter(m => m.method === 'sync.open').length === 3);
+  ws.emitFrame({
+    v: 1, type: 'response', id: ws.sent.filter(m => m.method === 'sync.open')[2].id, result: {
+      cacheEpoch: 'e1', sessionIds: ['sq'], total: 1,
+      sessions: [{ id: 'sq', title: 'Quota Chat', provider: 'claude', status: 'idle', canSend: true, draft: '', draftRevision: '0', configRevision: '0', quotaWait: { state: 'waiting', dueAt, estimated: false } }],
+      messages: [], messagesBefore: null, approvals: [], projects: [], providers: {},
+    },
+  });
+  await sWait;
+  assert.equal(h.$('cancelWait').hidden, false);
+  h.$('cancelWait').click();
+  h.$('cancelWait').click(); // duplicate click ignored while stop in flight
+  await until(() => ws.sent.filter(m => m.method === 'sessions.stop').length === 1);
+  assert.equal(ws.sent.filter(m => m.method === 'sessions.stop').length, 1);
+  ws.emitFrame({ v: 1, type: 'response', id: ws.sent.filter(m => m.method === 'sessions.stop')[0].id, result: { stopped: true } });
+});

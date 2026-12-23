@@ -2407,7 +2407,7 @@ export class Core extends EventEmitter {
       // Byte-bounded pages, newest first by cursor; clients load older pages on request.
       case 'session.hydrate': { const {id,revision,draftRevision,draft,draftAttachments,view}=this.store.session(p.id); return {version:1,session:{id,revision,draftRevision,draft,draftAttachments,view}}; }
       case 'session.messages': this.flush(); return messagePage(this.store, p.id, p.before, p.maxBytes);
-      case 'session.messageText': this.flush(); return messageChunk(this.store, p.id, p.messageId, p.offset);
+      case 'session.messageText': this.flush(); return messageChunk(this.store, p.id, p.messageId, p.offset, p.expectedRevision);
       case 'session.draft': return this.draft(p.id, p.text, p.expectedRevision, Number(p.scroll) || 0,p.attachmentIds,p.view);
       case 'attachments.import': {const asset=await this.attachments.import(p.sessionId,p.path,this.imageRefusal(this.store.session(p.sessionId)));this.changed();return asset;}
       case 'attachments.remove': return this.attachments.remove(p.sessionId,p.id);

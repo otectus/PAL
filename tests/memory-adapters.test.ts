@@ -273,3 +273,52 @@ test('QdrantVectorRepository accepts every ArtifactKind including statement and 
     /Unsupported artifact kind: bogus_kind/,
   );
 });
+
+test('memory-environment preload strips inherited credentials for both prefixes and aligns package and CI test commands', async () => {
+  const child = await execFileAsync(process.execPath, [
+    '--import', './tests/fixtures/memory-environment.ts',
+    '-e', `
+      const keys = ['MEMORY_CREDENTIALS_FILE', 'NEO4J_PASSWORD', 'QDRANT_API_KEY'];
+      const absent = {};
+      for (const prefix of ['PAL', 'CERE']) {
+        for (const key of keys) absent[prefix + '_' + key] = process.env[prefix + '_' + key] === undefined;
+      }
+      const neo4j = new URL(process.env.PAL_NEO4J_URI || '');
+      const qdrant = new URL(process.env.PAL_QDRANT_URL || '');
+      process.stdout.write(JSON.stringify({
+        absent,
+        neo4jHost: neo4j.hostname,
+        neo4jPort: neo4j.port,
+        qdrantHost: qdrant.hostname,
+        qdrantPort: qdrant.port,
+      }));
+    `,
+  ], {
+    env: {
+      PATH: process.env.PATH ?? '',
+      PAL_MEMORY_CREDENTIALS_FILE: '/synthetic/pal-creds.json',
+      PAL_NEO4J_PASSWORD: 'synthetic-pal-neo4j-value',
+      PAL_QDRANT_API_KEY: 'synthetic-pal-qdrant-value',
+      CERE_MEMORY_CREDENTIALS_FILE: '/synthetic/cere-creds.json',
+      CERE_NEO4J_PASSWORD: 'synthetic-cere-neo4j-value',
+      CERE_QDRANT_API_KEY: 'synthetic-cere-qdrant-value',
+      PAL_NEO4J_URI: 'bolt://example.invalid:7687',
+      PAL_QDRANT_URL: 'https://example.invalid:6333',
+    },
+  });
+  const reported = JSON.parse(child.stdout);
+  assert.ok(!child.stdout.includes('synthetic-'), 'child output must never leak synthetic credential strings');
+  for (const [name, isAbsent] of Object.entries(reported.absent)) assert.equal(isAbsent, true, `${name} must be cleared`);
+  assert.equal(reported.neo4jHost, '127.0.0.1');
+  assert.equal(reported.neo4jPort, '9');
+  assert.equal(reported.qdrantHost, '127.0.0.1');
+  assert.equal(reported.qdrantPort, '9');
+
+  const pkg = JSON.parse(await readFile('package.json', 'utf8'));
+  const desktopWorkflow = await readFile('.github/workflows/desktop-check.yml', 'utf8');
+  const mobileWorkflow = await readFile('.github/workflows/mobile-check.yml', 'utf8');
+  const preloadPattern = /node --import \.\/tests\/fixtures\/memory-environment\.ts --test\b/;
+  assert.match(pkg.scripts.test, preloadPattern);
+  assert.match(desktopWorkflow, preloadPattern);
+  assert.match(mobileWorkflow, preloadPattern);
+});

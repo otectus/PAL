@@ -29,11 +29,11 @@ jobs:
         run: tools/build-node-addons.sh
       - name: Broker and gateway tests (JUnit report)
         # Node's JUnit reporter does not create its destination folder.
-        run: mkdir -p reports && PAL_TTS_DISABLED=1 node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=junit --test-reporter-destination=reports/mobile-contract.xml tests/remote.test.ts tests/remote-rate-limits.test.ts tests/remote-process.test.ts tests/mobile-transcript.test.ts tests/mobile-conformance.test.ts tests/mobile-compatibility.test.ts tests/mobile-release-evidence.test.ts tests/fanout.test.ts tests/send-queue.test.ts tests/core.test.ts tests/providers.test.ts tests/ollama.test.ts tests/desktop.test.ts tests/memory.test.ts
+        run: mkdir -p reports && PAL_TTS_DISABLED=1 node --import ./tests/fixtures/memory-environment.ts --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=junit --test-reporter-destination=reports/mobile-contract.xml tests/remote.test.ts tests/remote-rate-limits.test.ts tests/remote-process.test.ts tests/mobile-transcript.test.ts tests/mobile-conformance.test.ts tests/mobile-compatibility.test.ts tests/mobile-release-evidence.test.ts tests/fanout.test.ts tests/send-queue.test.ts tests/core.test.ts tests/providers.test.ts tests/ollama.test.ts tests/desktop.test.ts tests/memory.test.ts
       - name: Test report
         if: ${{ !cancelled() }}
         run: node tools/ci-test-report.mjs reports >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
           name: mobile-contract-reports
@@ -70,7 +70,7 @@ jobs:
         if: ${{ !cancelled() }}
         working-directory: .
         run: node tools/ci-test-report.mjs mobile/android/core/protocol/build/test-results mobile/android/core/data/build/test-results mobile/android/app/build/test-results >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
           name: mobile-android-reports
@@ -80,7 +80,7 @@ jobs:
             mobile/android/app/build/reports/lint-results-*.html
           if-no-files-found: warn
           retention-days: 14
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pal-mobile-unsigned
           if-no-files-found: error
@@ -130,7 +130,7 @@ jobs:
       - name: Test report
         if: ${{ !cancelled() }}
         run: node tools/ci-test-report.mjs mobile/android/app/build/outputs/androidTest-results >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
           name: mobile-emulator-reports
@@ -196,7 +196,7 @@ jobs:
             adb install -r -t mobile/android/app/build/outputs/apk/debug/app-debug.apk
             adb install -r -t mobile/android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
             node tools/mobile-paired-check.ts --pairing ${{ matrix.pairing }} --evidence reports/paired-api-${{ matrix.api-level }}
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
           name: mobile-paired-api-${{ matrix.api-level }}

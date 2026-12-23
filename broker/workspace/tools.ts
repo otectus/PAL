@@ -11,7 +11,7 @@ import type { Workbench } from '../workbench.ts';
 import { WorkspaceError } from './fsclient.ts';
 import { find, list, readExcerpt, readable, search, statPath } from './files.ts';
 import { rootArgs, run as helper } from './fsclient.ts';
-import { extractOptions } from '../workbench.ts';
+import { extractOptions } from '../artifacts/extract.ts';
 import { normalizePath } from './policy.ts';
 import type { WorkspaceRoot } from './roots.ts';
 

@@ -1019,3 +1019,78 @@ test('a shared pairing response file is read only for its response URI',async t=
   await writeFile(file,'no response here');
   await assert.rejects(f.gateway.local('remote.readPairResponse',{path:file}),/does not contain a PAL pairing response/);
 });
+
+test('T20 (PAL-024) direct remote session/parent lookups avoid full catalog scans and onMessage projects once per authorized broadcast', async t => {
+  const f = await fixture(t);
+  const outside = await mkdtemp(join(tmpdir(), 'pal-t20-outside-'));
+  t.after(() => rm(outside, { recursive: true, force: true }));
+
+  const target = await f.core.create({ provider: 'codex', cwd: f.directory, trusted: true, title: 'Target' });
+  const parent = await f.core.create({ provider: 'codex', cwd: f.directory, trusted: true, title: 'Parent' });
+  const child = await f.core.create({ provider: 'codex', cwd: f.directory, trusted: true, title: 'Child' });
+  f.core.updateSession(child.id, { parentId: parent.id });
+  const denied = await f.core.create({ provider: 'codex', cwd: outside, trusted: true, title: 'Outside' });
+  const temp = await f.core.create({ provider: 'codex', cwd: f.directory, trusted: true, temporary: true, title: 'Temp' });
+  // Seed 200 unrelated sessions so any accidental full catalog scan is obvious.
+  for (let i = 0; i < 200; i++) {
+    f.core.store.saveSession({ ...target, id: randomUUID(), title: `Unrelated ${i}`, updated: i });
+  }
+
+  // Pair a second device in the same project and a third device restricted to `outside`.
+  const addPeer = async (projectPath: string) => {
+    const devId = randomUUID(), cKey = keypair(), aKey = keypair();
+    const dev = { ...f.device, id: devId, name: 'Peer ' + devId.slice(0, 6), connectionKey: pub(cKey), actionKey: pub(aKey), projects: [{ id: randomUUID(), name: 'P', path: projectPath }] };
+    f.gateway.registry.saveDevice(dev);
+    const peer = await connect(t, { ...f, device: dev, connection: cKey, action: aKey } as any);
+    await peer.request('sync.open', {});
+    return { dev, peer };
+  };
+  const p1 = await connect(t, f); await p1.request('sync.open', {});
+  const { peer: p2 } = await addPeer(f.directory);
+  const { peer: pDenied } = await addPeer(outside);
+
+  // Instrument Store.sessions() and DB message projection queries.
+  let fullCatalogScans = 0;
+  const origSessions = f.core.store.sessions.bind(f.core.store);
+  f.core.store.sessions = () => { fullCatalogScans++; return origSessions(); };
+
+  // 1) Router.session direct lookup makes ZERO full catalog scans (allowed, denied, missing, temporary).
+  assert.equal(f.gateway.router.session(f.device, target.id).id, target.id);
+  assert.throws(() => f.gateway.router.session(f.device, denied.id), (e: any) => e.code === 'SCOPE_DENIED');
+  assert.throws(() => f.gateway.router.session(f.device, temp.id), (e: any) => e.code === 'SCOPE_DENIED');
+  assert.throws(() => f.gateway.router.session(f.device, randomUUID()), (e: any) => e.code === 'SCOPE_DENIED');
+  assert.equal(fullCatalogScans, 0, 'Router.session must never scan the full catalog');
+
+  // 2) approvalDto parent chain lookup makes ZERO full catalog scans and omits inaccessible parents.
+  const waiting = f.core.approval(child.id, { kind: 'provider', title: 'Ask', detail: 'd', choices: ['allow', 'deny'] });
+  const aObj = [...f.core.approvals.values()][0].value;
+  const dto = f.gateway.router.approvalDto(f.device, aObj);
+  assert.deepEqual(dto.parentSessionIds, [parent.id]);
+  assert.equal(fullCatalogScans, 0, 'approvalDto parent lookup must never scan the full catalog');
+  f.core.answer({ id: aObj.id, choice: 'deny' }); await waiting;
+
+  // 3) onMessage computes mobileMessage projection ONCE across 2 allowed peers + 1 denied peer, and ZERO times for an entirely denied event!
+  let projectionPrepares = 0;
+  const origPrepare = f.core.store.db.prepare.bind(f.core.store.db);
+  f.core.store.db.prepare = ((sql: string) => {
+    if (sql.includes('FROM messages WHERE session_id=? AND id=?')) projectionPrepares++;
+    return origPrepare(sql);
+  }) as any;
+
+  const msgAllowed = { id: randomUUID(), sessionId: target.id, role: 'assistant' as const, kind: 'text' as const, text: 'Broadcast once', time: Date.now(), revision: '1' };
+  f.core.store.message(msgAllowed);
+  f.gateway.onMessage(msgAllowed);
+  for (let n = 0; n < 100 && (!p1.events.some(e => e.data?.id === msgAllowed.id) || !p2.events.some(e => e.data?.id === msgAllowed.id)); n++) {
+    await new Promise(r => setTimeout(r, 10));
+  }
+  assert.equal(projectionPrepares, 1, 'two allowed peers share one lazy projection');
+  assert.equal(fullCatalogScans, 0, 'onMessage makes zero catalog scans');
+  assert.equal(pDenied.events.some(e => e.data?.id === msgAllowed.id), false);
+
+  // Entirely denied (temporary session): ZERO projections!
+  projectionPrepares = 0;
+  const msgTemp = { id: randomUUID(), sessionId: temp.id, role: 'assistant' as const, kind: 'text' as const, text: 'Secret temp', time: Date.now(), revision: '1' };
+  f.core.store.message(msgTemp);
+  f.gateway.onMessage(msgTemp);
+  assert.equal(projectionPrepares, 0, 'entirely denied event computes zero projections');
+});

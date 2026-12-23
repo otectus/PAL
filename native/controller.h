@@ -64,6 +64,8 @@ class Controller : public QObject {
     Q_PROPERTY(bool connected READ connected NOTIFY stateChanged)
     // The socket is open but the broker has not answered for a while (frozen, overloaded).
     Q_PROPERTY(bool brokerUnresponsive READ brokerUnresponsive NOTIFY stateChanged)
+    Q_PROPERTY(bool stateAuthoritative READ stateAuthoritative NOTIFY stateChanged)
+    Q_PROPERTY(bool stateRecoveryFailed READ stateRecoveryFailed NOTIFY stateChanged)
     Q_PROPERTY(bool overlay READ overlay CONSTANT)
     Q_PROPERTY(QUrl layoutSettingsUrl READ layoutSettingsUrl CONSTANT)
     Q_PROPERTY(QString assetPath READ assetPath CONSTANT)
@@ -99,6 +101,9 @@ public:
     QString selectedId() const { return m_selected; }
     bool connected() const { return m_socket.state()==QLocalSocket::ConnectedState&&m_responsive; }
     bool brokerUnresponsive() const { return m_socket.state()==QLocalSocket::ConnectedState&&!m_responsive; }
+    bool stateAuthoritative() const { return m_stateAuthoritative; }
+    bool stateRecoveryFailed() const { return m_stateRecoveryFailed; }
+    Q_INVOKABLE void retryStateSync();
     bool overlay() const { return m_overlay; }
     QUrl layoutSettingsUrl() const;
     QString assetPath() const;
@@ -165,7 +170,9 @@ public:
     /** Opens one JSON file the user chose and returns at most 2 MB of its text. */
     Q_INVOKABLE QString chooseJson(const QString &title);
     /** Starts raw PCM capture/playback for a broker realtime session. Audio never enters QML. */
-    Q_INVOKABLE bool startRealtimeAudio(const QString &sessionId,int inputRate,int outputRate);
+    Q_INVOKABLE int beginRealtimeStart(QObject *surface, const QString &conversationId, const QString &surfaceId, const QVariantMap &params);
+    Q_INVOKABLE void cancelRealtimeStart(const QString &surfaceId);
+    Q_INVOKABLE bool startRealtimeAudio(const QString &sessionId,int inputRate,int outputRate,const QString &surfaceId={});
     Q_INVOKABLE void interruptRealtimeAudio();
     Q_INVOKABLE void stopRealtimeAudio(bool notifyBroker=true);
     Q_INVOKABLE void saveHomePosition();
@@ -227,6 +234,8 @@ signals:
     // A broker terminal frame (screen delta, state, scroll); {kind:"resync"} when held frames were dropped.
     void terminalEvent(const QVariantMap &event);
     void realtimeEvent(const QVariantMap &event);
+    void realtimeAudioReady(const QString &sessionId);
+    void realtimeAudioStopped(const QString &sessionId, const QString &reason);
     // Editors persist unsaved text before a window hides, expands or quits.
     void flushDrafts();
     void attachmentRequested(const QString &path);
@@ -239,7 +248,37 @@ private:
     QString m_pendingConversationFolder;
     bool m_overlay, m_expanded=false, m_dragging=false, m_roamStep=false, m_petHovered=false;
     QLocalSocket m_socket;
-    QHash<QString, QString> m_hydration;
+    quint64 m_connectionGeneration=0;
+    struct PendingRealtimeStart {
+        int requestId=-1;
+        QString conversationId;
+        QString surfaceId;
+        QPointer<QObject> surface;
+        quint64 connectionGeneration=0;
+        bool invalidated=false;
+    };
+    QHash<int, PendingRealtimeStart> m_pendingRealtimeStarts;
+    QSet<QString> m_stoppedRealtimeSessions;
+    struct SnapshotCandidate {
+        bool active=false;
+        quint64 connectionGeneration=0;
+        quint64 candidateId=0;
+        QVariant revision;
+        QVariantMap state;
+        QSet<QString> pendingFields;
+        QHash<QString, QString> fieldBuffers;
+        QHash<QString, int> expectedOffsets;
+        QHash<int, QString> fieldRequests;
+        bool initialSubscribe=false;
+    };
+    SnapshotCandidate m_candidate;
+    quint64 m_nextCandidateId=0;
+    bool m_stateAuthoritative=false;
+    bool m_stateRecoveryFailed=false;
+    bool m_needsSubscribe=false;
+    int m_subscribeRequest=-1;
+    int m_stateReloadRequest=-1;
+    int m_hydrationRetries=0;
     QByteArray m_buffer;
     QVariantMap m_state, m_animations;
     QVariantList m_avatars;
@@ -281,7 +320,20 @@ private:
     int m_messagesRequest=-1, m_olderRequest=-1;
     qint64 m_olderCursor=0;
     QSet<QString> m_liveMessages;
-    QHash<int,QVariantMap> m_copies;
+    struct CopyState {
+        quint64 generation=0;
+        quint64 connectionGeneration=0;
+        QString sessionId;
+        QString messageId;
+        QString revision;
+        bool hasRevision=false;
+        int expectedOffset=0;
+        int expectedLength=-1;
+        bool hideCitations=false;
+        QString text;
+    };
+    quint64 m_copyGeneration=0;
+    QHash<int,CopyState> m_copies;
     QPointer<QQuickView> m_petMirror;
     QPoint m_settleTarget;
     QPointF m_settlePosition;
@@ -322,9 +374,21 @@ private:
     bool m_compactShowPending = false;
     QSystemTrayIcon *m_tray=nullptr;
     QProcess *m_overlayProcess=nullptr;
+    QPointer<QProcess> m_brokerLaunchProcess;
+    QTimer m_brokerLaunchTimer;
+    quint64 m_brokerLaunchGeneration=0;
+    bool m_brokerLaunchManagedConfirmed=false;
     QProcess *m_realtimeCapture=nullptr;
     QProcess *m_realtimePlayback=nullptr;
     QString m_realtimeSession;
+    QString m_realtimeSurfaceId;
+    quint64 m_realtimeGeneration=0;
+    quint64 m_realtimePlaybackGeneration=0;
+    bool m_realtimePlaybackStarted=false;
+    bool m_realtimeCaptureStarted=false;
+    bool m_realtimeAudioReadyEmitted=false;
+    QByteArray m_realtimePlaybackPending;
+    QTimer m_realtimeStartTimer;
     int m_realtimeOutputRate=0;
     qint64 m_realtimePlaybackUntil=0;
     QTimer m_realtimeDrain;
@@ -348,11 +412,26 @@ private:
     void stopOverlay();
     bool managedBroker() const;
     void launchBroker(bool initial);
+    void startBrokerServiceStep(quint64 generation, bool afterImport);
+    void launchBrokerDirect();
+    void cancelBrokerLaunch(bool synchronous);
     void flushOfflineDrafts();
     void sendHeldDraft(const QVariantMap &draft);
     void retainDeferredDraft(int request);
     void receive();
-    bool startRealtimePlayback();
+    void sendSubscribe();
+    void abandonCandidate();
+    void stageSnapshot(const QVariantMap &state, bool fromSubscribe);
+    void handleStateFieldReply(int id, const QVariantMap &page, bool isError, const QString &errorCode, const QString &errorMessage);
+    void recoverHydration(bool initialSubscribe, const QString &errorMessage);
+    void commitState(const QVariantMap &state, bool runSubscribeInit);
+    void finishSubscribeInit();
+    void sendRealtimeStopOnce(const QString &sessionId);
+    void retireRealtimeProcess(QProcess *process, bool synchronous);
+    bool startRealtimePlayback(quint64 generation);
+    void checkRealtimeReady(quint64 generation);
+    void failRealtimeAudio(quint64 generation, const QString &message);
+    void stopRealtimeAudioInternal(bool notifyBroker, bool synchronous, const QString &reason={});
     void scheduleRealtimePlaybackComplete();
     void applyState(const QVariantMap &state);
     void syncPet();

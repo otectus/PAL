@@ -15,7 +15,7 @@ import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.isEnabled
 import androidx.compose.ui.test.isPopup
 import androidx.compose.ui.test.isSelectable
-import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
@@ -137,7 +137,12 @@ class OwnerScreensTest {
             step("Activity · ${session.title}") { if (menu(text(R.string.activity_label))) { settle(); clear() } }
             step("Pinned replies · ${session.title}") { if (menu(text(R.string.pinned_replies))) { settle(); clear() } }
             step("Timed media · ${session.title}") { if (menu("Generate video or music…")) { settle(); clear() } }
-            step("Collections · ${session.title}") { if (menu("xAI document collections…")) { settle(); clear() } }
+            step("Collections · ${session.title}") {
+                val eligible = session.provider == "xai" && repository.state.value.supports("owner.xaiCollections.list")
+                val opened = menu("xAI document collections…")
+                if (eligible) check(opened) { "xAI document collections menu must be present when eligible for ${session.title}" }
+                if (opened) { settle(); clear() }
+            }
             step("Attach · ${session.title}") {
                 val attach = hasContentDescription(text(R.string.attach_image)) and hasClickAction()
                 if (count(attach) > 0) { compose.onAllNodes(attach)[0].performClick(); compose.waitForIdle(); if (shows(text(R.string.refs_add))) { tap(text(R.string.refs_add), isPopup()); settle() }; clear() }

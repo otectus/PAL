@@ -212,7 +212,7 @@ internal fun RecordingContent(opened: JsonObject?, transcript: JsonObject?, cues
                 else Button(load, enabled = recording.isTrue("available"), modifier = Modifier.fillMaxWidth().heightIn(min = PALLayout.target)) { Icon(Icons.Default.PlayArrow, null); Text(stringResource(R.string.media_load, byteSize(recording.num("bytes")))) }
                 if (!recording.isTrue("available")) Text(stringResource(R.string.media_missing), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
             } else PlayerControls(playback, recording.isTrue("video"))
-            if (transcript == null && opened != null) {
+            if (transcript == null) {
                 Text(stringResource(R.string.media_no_transcript), style = MaterialTheme.typography.bodySmall)
                 if (canTranscribe && opened.isTrue("canTranscribe")) OutlinedButton(transcribe, enabled = !busy && pending == null, modifier = Modifier.heightIn(min = PALLayout.target)) { Text(stringResource(R.string.media_transcribe)) }
                 else Text(stringResource(R.string.media_set_up), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)

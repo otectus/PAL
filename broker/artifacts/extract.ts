@@ -108,3 +108,15 @@ export class Extractor {
   }
   close() { clearTimeout(this.idle); void this.worker?.terminate(); this.worker = undefined; }
 }
+
+/** Extraction options a client or model may set: page range, CSV delimiter, hidden sheets. */
+export function extractOptions(value: unknown): Record<string, unknown> {
+  if (value === undefined || value === null) return {};
+  const v = value as Record<string, unknown>;
+  if (typeof v !== 'object' || Object.keys(v).some(key => !['fromPage', 'toPage', 'delimiter', 'includeHidden'].includes(key))) throw new Error('Invalid extraction options');
+  const out: Record<string, unknown> = {};
+  for (const key of ['fromPage', 'toPage']) if (v[key] !== undefined) { if (!Number.isInteger(v[key]) || (v[key] as number) < 1) throw new Error('Pages are numbered from 1'); out[key] = v[key]; }
+  if (v.delimiter !== undefined) { if (![',', '\t', ';', '|'].includes(v.delimiter as string)) throw new Error('The delimiter is a comma, tab, semicolon or bar'); out.delimiter = v.delimiter; }
+  if (v.includeHidden !== undefined) { if (typeof v.includeHidden !== 'boolean') throw new Error('Invalid hidden-sheet choice'); out.includeHidden = v.includeHidden; }
+  return out;
+}

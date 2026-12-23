@@ -15,8 +15,13 @@ import { Core } from '../broker/core.ts';
 import { Store } from '../broker/store.ts';
 import { MobileGateway } from '../broker/remote/server.ts';
 
+const requireBrowser = process.argv.includes('--require-browser') || process.env.PAL_REQUIRE_BROWSER === '1';
 const chrome = ['/usr/bin/google-chrome-stable', '/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome'].find(path => { try { accessSync(path, constants.X_OK); return true; } catch { return false; } });
-if (!chrome) { console.log('SKIPPED: no Chrome or Chromium is installed'); process.exit(0); }
+if (!chrome) {
+  if (requireBrowser) { console.error('FAILED: required Chrome or Chromium binary is not installed'); process.exit(1); }
+  console.log('SKIPPED: no Chrome or Chromium is installed');
+  process.exit(0);
+}
 const at = process.argv.indexOf('--out'), out = at > 0 ? process.argv[at + 1] : join(tmpdir(), 'pal-browser-check'); mkdirSync(out, { recursive: true });
 const free = async () => { const server = createServer(); await new Promise<void>(done => server.listen(0, '127.0.0.1', done)); const { port } = server.address() as any; await new Promise<void>(done => server.close(() => done())); return port as number; };
 const until = async (what: () => any, name: string) => { for (let i = 0; i < 300; i++) { const value = await what(); if (value) return value; await new Promise(done => setTimeout(done, 50)); } throw new Error('Timed out waiting for ' + name); };
@@ -25,8 +30,8 @@ const base = await mkdtemp(join(tmpdir(), 'pal-browser-check-')), project = join
 let sends = 0; const core = new Core(new Store(join(base, 'state')), (_session: any, h: any) => ({ async send(_t: string, _i: any, o: any) { sends++; h.policy?.(true); o?.beforeAccept?.(); o?.onDispatched?.(); o?.onAccepted?.(); setTimeout(() => { h.event({ type: 'message', id: 'r' + sends, text: 'Here is what I found.\n\n<b>This is text, not markup.</b>' }); h.event({ type: 'complete' }); }, 150); }, async interrupt() {}, async close() {} }) as any);
 core.capabilities.codex = { available: true, remoteRestricted: true } as any;
 const gateway = new MobileGateway(core), port = await free(), local = (method: string, params: any = {}) => gateway.local(method, params) as Promise<any>;
-const session = await core.create({ provider: 'codex', cwd: project, trusted: true, title: 'Fix the importer' }); await core.create({ provider: 'codex', cwd: project, trusted: true, title: 'Release notes' });
-for (const [role, text, ago] of [['user', 'The importer drops the last row of a file without a newline.', 20], ['assistant', 'I can reproduce it: the reader only yields a row when it meets a line break. I will flush what is left when the file ends.', 18], ['user', 'Good. Keep the old format working.', 12]] as const) core.store.message({ id: randomUUID(), sessionId: session.id, role, text, time: Date.now() - ago * 60_000 } as any);
+const session = await core.create({ provider: 'codex', cwd: project, trusted: true, title: 'Fix the importer' }); const otherSession = await core.create({ provider: 'codex', cwd: project, trusted: true, title: 'Release notes' });
+for (const [role, text, ago, kind] of [['user', 'The importer drops the last row of a file without a newline.', 20, undefined], ['assistant', 'I can reproduce it: the reader only yields a row when it meets a line break. I will flush what is left when the file ends.', 18, undefined], ['user', 'Continue after limit reset.', 15, 'continuation'], ['user', 'Good. Keep the old format working.', 12, undefined]] as const) core.store.message({ id: randomUUID(), sessionId: session.id, role, text, ...(kind ? { kind } : {}), time: Date.now() - ago * 60_000 } as any);
 
 const browser = spawn(chrome, ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${join(base, 'profile')}`, '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-sync', '--disable-background-networking', '--disable-component-update', '--disable-default-apps', '--metrics-recording-only', '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1', '--force-dark-mode', 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
 let stderr = ''; browser.stderr.setEncoding('utf8'); browser.stderr.on('data', data => { stderr = (stderr + data).slice(-20_000); });
@@ -60,9 +65,49 @@ try {
   await until(() => evaluate(`document.querySelectorAll('#sessions button').length`).then((n: number) => n === 2), 'two conversations'); await shot('list');
   // Its keys sign and cannot be taken out.
   assert.equal(await evaluate(`(async () => { const db = await new Promise(done => { const r = indexedDB.open('pal-companion', 1); r.onsuccess = () => done(r.result); }); const self = await new Promise(done => { const r = db.transaction('identity').objectStore('identity').get('self'); r.onsuccess = () => done(r.result); }); db.close(); let out = []; for (const key of [self.connection, self.action]) { try { await crypto.subtle.exportKey('pkcs8', key); out.push('exported'); } catch { out.push(key.extractable ? 'extractable' : 'kept'); } } return out.join(); })()`), 'kept,kept');
-  await evaluate(`[...document.querySelectorAll('#sessions button')].find(node => node.textContent.includes('Fix the importer')).click()`); await until(() => evaluate(`document.querySelectorAll('#messages li').length`).then((n: number) => n === 3), 'three messages'); await shot('conversation');
-  await type('text', 'Also add a test for it.'); await evaluate(`document.getElementById('composer').requestSubmit()`); await until(() => sends === 1, 'the message'); await until(() => evaluate(`document.getElementById('messages').textContent.includes('Here is what I found.')`), 'the reply');
+  await evaluate(`[...document.querySelectorAll('#sessions button')].find(node => node.textContent.includes('Fix the importer')).click()`); await until(() => evaluate(`document.querySelectorAll('#messages li').length`).then((n: number) => n === 4), 'four messages'); await shot('conversation');
+  // T23: Continuation message attributed to PAL note, never "You"; no aria-live on #messages; compact #liveStatus present.
+  assert.equal(await evaluate(`document.getElementById('messages').hasAttribute('aria-live')`), false, '#messages has no aria-live');
+  assert.equal(await evaluate(`document.getElementById('liveStatus').getAttribute('aria-live')`), 'polite', '#liveStatus is polite');
+  const contCheck = await evaluate(`(() => { const row = [...document.querySelectorAll('#messages li')].find(li => li.textContent.includes('Continue after limit reset.')); return row ? { cls: row.className, text: row.textContent } : null; })()`);
+  assert.ok(contCheck && contCheck.cls === 'note' && contCheck.text.includes('PAL · Automatic continuation') && !/\bYou\b/.test(contCheck.text), 'continuation attributed to PAL');
+
+  // T12: Draft isolation across switching A -> B -> A, plus desktop draft conflict review prompt & safe cancel.
+  await type('text', 'Browser isolated draft');
+  await evaluate(`[...document.querySelectorAll('#sessions button')].find(node => node.textContent.includes('Release notes')).click()`);
+  await until(() => evaluate(`document.getElementById('title').textContent.includes('Release notes')`), 'switched to Release notes');
+  assert.equal(await evaluate(`document.getElementById('text').value`), '', 'draft from A does not cross to B');
+  await evaluate(`[...document.querySelectorAll('#sessions button')].find(node => node.textContent.includes('Fix the importer')).click()`);
+  await until(() => evaluate(`document.getElementById('title').textContent.includes('Fix the importer') && document.querySelectorAll('#messages li').length === 4`), 'returned to Fix the importer');
+  assert.equal(await evaluate(`document.getElementById('text').value`), 'Browser isolated draft', 'A draft restored on return');
+  // Set a differing desktop draft -> browser requires review; cancelling sends nothing.
+  core.draft(session.id, 'Unsent desktop draft', core.store.session(session.id).draftRevision || '0');
+  await evaluate(`document.getElementById('composer').requestSubmit()`);
+  await until(() => evaluate(`document.getElementById('confirm').open`), 'conflict review prompt');
+  assert.ok((await text('confirmBody')).includes('Unsent desktop draft'));
+  await click('confirmNo');
+  await until(() => evaluate(`!document.getElementById('confirm').open`), 'review closed');
+  assert.equal(sends, 0, 'cancelled conflict sends nothing');
+  // Clear desktop draft (advancing draftRevision) and confirm the review prompt to send once; verify incremental DOM node identity on reply!
+  core.draft(session.id, '', core.store.session(session.id).draftRevision || '0');
+  await evaluate(`window.__palFirstRow = document.querySelector('#messages li');`);
+  await type('text', 'Also add a test for it.'); await evaluate(`document.getElementById('composer').requestSubmit()`);
+  await until(() => evaluate(`document.getElementById('confirm').open`), 'revision change review prompt');
+  await click('confirmYes');
+  await until(() => sends === 1, 'the message'); await until(() => evaluate(`document.getElementById('messages').textContent.includes('Here is what I found.')`), 'the reply');
+  assert.equal(await evaluate(`document.querySelector('#messages li') === window.__palFirstRow`), true, 'unrelated row DOM node identity preserved');
   assert.equal(await evaluate(`document.querySelectorAll('#messages b').length`), 0, 'markup stays text'); assert.ok((await text('messages')).includes('<b>This is text, not markup.</b>')); assert.equal(await evaluate(`document.getElementById('text').value`), '');
+
+  // T23: Quota wait display & explicit cancel via sessions.stop clears broker wait.
+  core.store.saveSession({ ...core.store.session(session.id), quotaWait: { state: 'waiting', dueAt: Date.now() + 3600_000, estimated: true, reason: 'rate_limit', attempts: 1, startedAt: Date.now() } as any });
+  core.emit('state', core.snapshot());
+  await until(() => visible('quotaWait').catch(() => false), 'quota wait banner');
+  assert.ok((await text('quotaWaitText')).includes('estimated'), 'estimated quota wait shown');
+  assert.equal(await visible('cancelWait'), true, 'cancel wait visible');
+  await click('cancelWait');
+  await until(() => !core.store.session(session.id).quotaWait, 'broker wait cleared by Stop');
+  await until(() => evaluate(`document.getElementById('quotaWait').hidden`), 'quota wait banner hidden after cancel');
+  void otherSession;
   const asked = core.approval(session.id, { kind: 'provider', title: 'Run the tests?', detail: 'npm test -- importer', choices: ['allow', 'deny'] }); await until(() => visible('showApprovals'), 'the request'); await click('showApprovals'); await until(() => evaluate(`document.querySelectorAll('.request button').length === 2`), 'Deny and Allow'); await shot('request');
   await evaluate(`[...document.querySelectorAll('.request button')].find(node => node.textContent === 'Allow').click()`); await until(() => evaluate(`document.getElementById('confirm').open`), 'the question'); await click('confirmYes'); assert.equal((await asked).choice, 'allow');
   // Narrow, and light.

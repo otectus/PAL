@@ -31,6 +31,14 @@ object CommandOutcomes {
     fun answering(commands: List<PendingCommand>, approvalId: String, digest: String): Boolean =
         commands.any { it.method == "approvals.answer" && it.approvalId == approvalId && it.approvalDigest == digest && it.status != "unknown" }
 
+    /** True when a sessions.send record retains durable non-sensitive evidence for post-acceptance cleanup. */
+    fun hasSendCleanupEvidence(command: PendingCommand): Boolean =
+        command.method == "sessions.send" &&
+            command.sessionId != null &&
+            command.expectedDraftRevision != null &&
+            command.submittedTextHash != null &&
+            command.submittedAttachments != null
+
     /** Plain-language name for an unresolved command. */
     fun describe(command: PendingCommand): String = when (command.method) {
         "sessions.send" -> "Send a message"

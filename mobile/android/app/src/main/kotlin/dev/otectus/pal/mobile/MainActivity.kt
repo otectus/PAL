@@ -685,7 +685,11 @@ private fun SessionsScreen(repository: PALRepository, state: MobileState, select
         val text = query.trim()
         if (text.length < 2 || !state.supports("sessions.list")) return@LaunchedEffect
         delay(350); searching = true
-        try { repository.searchSessions(text) } catch (cancelled: CancellationException) { throw cancelled } catch (failure: Exception) { searchError = failure.localizedMessage ?: strings.getString(R.string.mobile_desktop_search_failed) } finally { searching = false }
+        try { repository.searchSessions(text) }
+        catch (cancelled: CancellationException) { throw cancelled }
+        catch (_: dev.otectus.pal.mobile.data.StaleResultException) { /* Superseded by a newer search */ }
+        catch (failure: Exception) { if (query.trim() == text) searchError = failure.localizedMessage ?: strings.getString(R.string.mobile_desktop_search_failed) }
+        finally { if (query.trim() == text) searching = false }
     }
     val transferSource = state.sessions.firstOrNull { it.id == transferSourceId }
     val sessions = remember(state.sessions, query, showArchived) { state.sessions.filter { it.archived == showArchived && (query.isBlank() || listOf(it.title, it.project.orEmpty(), it.provider, it.folderName.orEmpty()).any { value -> value.contains(query.trim(), true) }) }.sortedWith(compareBy<Session> { it.status != "waiting" }.thenByDescending { it.pinned }.thenByDescending { it.updated }) }
@@ -734,15 +738,18 @@ private fun SessionsScreen(repository: PALRepository, state: MobileState, select
                 val moreSearchResults = search != null && unloadedMatches > 0
                 val detail = if (search != null && moreSearchResults)
                     strings.getQuantityString(if (search.truncated) R.plurals.library_matches_limited else R.plurals.library_matches, search.total, search.total, unloadedMatches)
+                else if (state.catalogLoadStalled) strings.getString(R.string.conversation_catalog_stalled)
                 else strings.getQuantityString(R.plurals.library_more, state.sessionsNotLoaded, state.sessionsNotLoaded)
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(PALLayout.small)) {
-                    Text(detail, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(detail, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall, color = if (state.catalogLoadStalled && !moreSearchResults) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
                     TextButton({
+                        val startedQuery = query.trim()
                         loadingMore = true
                         scope.launch {
                             try { if (moreSearchResults) repository.loadMoreSearchResults() else repository.loadMoreSessions() }
                             catch (cancelled: CancellationException) { throw cancelled }
-                            catch (failure: Exception) { searchError = failure.message }
+                            catch (_: dev.otectus.pal.mobile.data.StaleResultException) { /* Superseded by a newer search */ }
+                            catch (failure: Exception) { if (query.trim() == startedQuery) searchError = failure.message }
                             finally { loadingMore = false }
                         }
                     }, enabled = !loadingMore && state.connection is ConnectionState.Online) {
@@ -1191,7 +1198,7 @@ internal fun ChatScreen(repository: PALRepository, state: MobileState, session: 
                             if (state.supports("owner.media.timed.prepare") && state.supports("owner.media.timed.start"))
                                 DropdownMenuItem({ Text("Generate video or music…") }, { options = false; timedMediaOpen = true },
                                     leadingIcon = { Icon(Icons.Default.PlayArrow, null) })
-                            if (session.provider == "xai" && state.supports("provider.collections.v1"))
+                            if (session.provider == "xai" && state.supports("owner.xaiCollections.list"))
                                 DropdownMenuItem({ Text("xAI document collections…") }, { options = false; xaiCollectionsOpen = true },
                                     leadingIcon = { Icon(Icons.Default.Star, null) })
                         }
@@ -1239,6 +1246,26 @@ internal fun ChatScreen(repository: PALRepository, state: MobileState, session: 
                             finally { stoppingLocally = false }
                         }
                     }) else null)
+                }
+                if (state.cacheCapacityExceeded) Surface(
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = PALLayout.groupGap, vertical = PALLayout.tight),
+                    shape = MaterialTheme.shapes.medium,
+                ) {
+                    Column(Modifier.padding(PALLayout.groupGap)) {
+                        Text(stringResource(R.string.notice_cache_capacity_exceeded), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onErrorContainer)
+                        TextButton({ scope.launch { repository.dismissCacheCapacityNotice() } }) { Text(stringResource(R.string.mobile_dismiss)) }
+                    }
+                }
+                if (state.legacySendCleanupReview) Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = PALLayout.groupGap, vertical = PALLayout.tight),
+                    shape = MaterialTheme.shapes.medium,
+                ) {
+                    Column(Modifier.padding(PALLayout.groupGap)) {
+                        Text(stringResource(R.string.notice_send_confirmed_review_draft), style = MaterialTheme.typography.bodySmall)
+                        TextButton({ scope.launch { repository.dismissLegacySendReview() } }) { Text(stringResource(R.string.mobile_dismiss)) }
+                    }
                 }
                 if (storedDraft.conflict) Surface(
                     color = MaterialTheme.colorScheme.errorContainer,
@@ -1353,7 +1380,7 @@ internal fun ChatScreen(repository: PALRepository, state: MobileState, session: 
         hasOlder = state.activityBefore[session.id] != null, loadingOlder = activityOlderLoading,
         onLoadOlder = { activityOlderLoading = true; scope.launch { try { repository.loadOlderActivity(session.id) } catch (cancelled: CancellationException) { throw cancelled } catch (failure: Exception) { activityError = failure.message } finally { activityOlderLoading = false } } }) { item -> ActivityRow(repository, state, item) }
     if (timedMediaOpen) TimedMediaDialog(activity, repository, state, session.id) { timedMediaOpen = false }
-    if (xaiCollectionsOpen) XaiCollectionsDialog(activity, repository, session.id) { xaiCollectionsOpen = false }
+    if (xaiCollectionsOpen) XaiCollectionsDialog(activity, repository, state, session.id) { xaiCollectionsOpen = false }
     if (reviewingOutcome && unknownSend != null) AlertDialog(onDismissRequest = { reviewingOutcome = false }, title = { Text(stringResource(R.string.conversation_check_previous_send)) },
         text = { Text(stringResource(R.string.conversation_uncertain_send_body)) },
         confirmButton = { TextButton({ scope.launch { ownerCall { repository.acknowledgeUnknownCommand(unknownSend.commandId) }.onSuccess { error = null }.onFailure { error = it.message }; reviewingOutcome = false } }) { Text(stringResource(R.string.conversation_reviewed_pc)) } },

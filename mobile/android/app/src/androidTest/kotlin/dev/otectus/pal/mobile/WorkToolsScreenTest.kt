@@ -1,5 +1,6 @@
 package dev.otectus.pal.mobile
 
+import android.content.ClipData
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import androidx.activity.compose.setContent
@@ -7,12 +8,17 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.Clipboard
+import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
-import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -22,8 +28,12 @@ import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipe
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.unit.LayoutDirection
 import dev.otectus.pal.mobile.data.ConnectionState
 import dev.otectus.pal.mobile.data.MobileState
+import dev.otectus.pal.mobile.data.PairedDesktop
+import dev.otectus.pal.mobile.data.TerminalLease
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
@@ -139,4 +149,135 @@ class WorkToolsScreenTest {
     }
     private val online = ConnectionState.Online("Desktop", emptySet(), 0)
     @Test fun noToolsAreOfferedByADesktopWithoutThem() { assertTrue(artifactTools(MobileState(connection = online), "a.png", "image/png", "image").isEmpty()) }
+
+    @Test fun providerInferenceDialogGatesOperationsAndInvalidatesStaleAccountRevision() {
+        val repo = (compose.activity.application as PALApp).repository
+        val session = dev.otectus.pal.mobile.protocol.Session(id = "s-inf", provider = "openai", title = "Analysis", projectId = "p1", project = "/tmp", mode = "managed", status = "idle", updated = 1L)
+        val project = dev.otectus.pal.mobile.protocol.Project(id = "p1", name = "Proj", path = "/tmp", revision = "1")
+        val artifact = json("""{"id":"art-1","name":"doc.pdf"}""")
+        val version = json("""{"versionId":"v1","mime":"application/pdf"}""")
+        val providersRev1 = json("""{"huggingface":{"connections":[{"id":"hf-1","name":"HF Account","kind":"huggingface","revision":1}]},"mistral":{"connections":[{"id":"ms-1","name":"Mistral OCR","kind":"mistral","revision":1}]}}""")
+        val providersRev2 = json("""{"huggingface":{"connections":[{"id":"hf-1","name":"HF Account","kind":"huggingface","revision":2}]},"mistral":{"connections":[{"id":"ms-1","name":"Mistral OCR","kind":"mistral","revision":2}]}}""")
+
+        var dismissed = false
+        val stateHolder = androidx.compose.runtime.mutableStateOf(
+            MobileState(
+                connection = ConnectionState.Online("Desktop", setOf("owner.providerInference.run"), 0, role = "owner"),
+                sessions = listOf(session),
+                projects = listOf(project),
+                providers = providersRev1,
+            ),
+        )
+        dialog {
+            ProviderInferenceDialog(compose.activity, repo, stateHolder.value, session.id, artifact, version, { dismissed = true }) {}
+        }
+        // Only HF is authorized, so Mistral OCR chip must NOT appear.
+        compose.onNodeWithText("Hugging Face").assertIsDisplayed()
+        compose.onNodeWithText("Mistral OCR").assertDoesNotExist()
+        compose.onNodeWithText("HF Account · revision 1").assertIsDisplayed()
+
+        // Advancing connection revision invalidates prior selection and requires explicit review.
+        compose.activity.runOnUiThread {
+            stateHolder.value = stateHolder.value.copy(providers = providersRev2)
+        }
+        compose.waitForIdle()
+        compose.onNodeWithText("The selected account changed on the desktop. Select and review the updated revision before running.").assertIsDisplayed()
+        compose.onNodeWithText("Review and run").assertIsNotEnabled()
+
+        // Downgrading operations dismisses the dialog immediately without issuing any forbidden call.
+        compose.activity.runOnUiThread {
+            stateHolder.value = stateHolder.value.copy(connection = ConnectionState.Online("Desktop", emptySet(), 0))
+        }
+        compose.waitForIdle()
+        assertTrue(dismissed)
+    }
+
+    @Test fun xaiCollectionsDialogDismissesOnScopeLoss() {
+        val repo = (compose.activity.application as PALApp).repository
+        val session = dev.otectus.pal.mobile.protocol.Session(id = "s-xai", provider = "xai", title = "Grok", projectId = "p1", project = "/tmp", mode = "managed", status = "idle", updated = 1L)
+        var dismissed = false
+        val stateHolder = androidx.compose.runtime.mutableStateOf(
+            MobileState(
+                connection = ConnectionState.Online("Desktop", setOf("owner.xaiCollections.list"), 0, role = "owner"),
+                sessions = listOf(session),
+            ),
+        )
+        dialog {
+            XaiCollectionsDialog(compose.activity, repo, stateHolder.value, session.id) { dismissed = true }
+        }
+        // Without create/attach/delete operations, Create section is hidden.
+        compose.onNodeWithText("xAI document collections").assertIsDisplayed()
+        compose.onNodeWithText("Create collection").assertDoesNotExist()
+
+        // Revoking owner.xaiCollections.list dismisses the dialog immediately.
+        compose.activity.runOnUiThread {
+            stateHolder.value = stateHolder.value.copy(connection = ConnectionState.Online("Desktop", emptySet(), 0))
+        }
+        compose.waitForIdle()
+        assertTrue(dismissed)
+    }
+
+    @Test fun terminalScreenPasteRejectsStaleLeaseAndRendersRtlHistoryIcon() {
+        val repo = (compose.activity.application as PALApp).repository
+        val desktop = PairedDesktop(
+            desktopId = "desk-1",
+            desktopName = "Desktop",
+            deviceId = "dev-1",
+            deviceName = "Test Phone",
+            certificate = "cert",
+            spki = "spki",
+            endpoints = listOf("ws://127.0.0.1:9"),
+            connectionAlias = "conn",
+            actionAlias = "act",
+            pairedAt = 1L,
+        )
+        val lease = TerminalLease(leaseId = "lease-1", epoch = 1, controllerRevision = "1", lastSequence = 0L)
+        val retained = TerminalRetention().apply {
+            terminalId.value = "term-1"
+            terminal.value = json("""{"id":"term-1","title":"Shell","host":"desk","shell":"bash","state":"running","controllerRevision":"1","controller":{"kind":"device","deviceId":"dev-1","epoch":1}}""")
+            leaseTerminalId.value = "term-1"
+            this.lease.value = lease
+            attachGeneration = 1L
+            inputController.bind("term-1", lease, "dev-1", 1L)
+        }
+        val originalOwner = retained.inputController.active!!
+        val pendingClip = CompletableDeferred<ClipEntry?>()
+        val readStarted = CompletableDeferred<Unit>()
+        val nativeClipboard = compose.activity.getSystemService(android.content.ClipboardManager::class.java)
+        val fakeClipboard = object : Clipboard {
+            override val nativeClipboard: android.content.ClipboardManager get() = nativeClipboard
+            override suspend fun getClipEntry(): ClipEntry? {
+                readStarted.complete(Unit)
+                return pendingClip.await()
+            }
+            override suspend fun setClipEntry(clipEntry: ClipEntry?) = Unit
+        }
+        val state = MobileState(
+            connection = ConnectionState.Online("Desktop", setOf("terminal.input", "terminal.history"), 0, role = "owner"),
+            desktop = desktop,
+        )
+        dialog {
+            CompositionLocalProvider(
+                LocalClipboard provides fakeClipboard,
+                LocalLayoutDirection provides LayoutDirection.Rtl,
+            ) {
+                TerminalScreen(repo, state, compose.activity, null, retained)
+            }
+        }
+        compose.onNodeWithContentDescription(resources.getString(R.string.terminal_history_and_copy)).assertIsDisplayed()
+        compose.onNodeWithText(resources.getString(R.string.terminal_paste)).performScrollTo().performClick()
+        compose.waitUntil(5_000) { readStarted.isCompleted }
+
+        // Lose the control lease while the asynchronous clipboard read is still suspended.
+        compose.activity.runOnUiThread {
+            retained.lease.value = null
+            retained.inputController.bind("", null, null, 2L)
+        }
+        compose.waitForIdle()
+        pendingClip.complete(ClipEntry(ClipData.newPlainText("paste", "echo stale")))
+        compose.waitForIdle()
+
+        assertNull("Stale Paste must not enqueue after lease loss", retained.inputController.nextBatch(originalOwner))
+        assertEquals(0L, retained.inputController.lastSequence)
+    }
 }

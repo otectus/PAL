@@ -15,6 +15,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -25,7 +26,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
@@ -51,10 +52,14 @@ import dev.otectus.pal.mobile.data.ConnectionState
 import dev.otectus.pal.mobile.data.InputRecovery
 import dev.otectus.pal.mobile.data.MobileState
 import dev.otectus.pal.mobile.data.TerminalFrames
+import dev.otectus.pal.mobile.data.TerminalHistorySnapshot
+import dev.otectus.pal.mobile.data.TerminalInputController
 import dev.otectus.pal.mobile.data.TerminalKeys
 import dev.otectus.pal.mobile.data.TerminalLease
+import dev.otectus.pal.mobile.data.TerminalLeaseIdentity
 import dev.otectus.pal.mobile.data.TerminalRun
 import dev.otectus.pal.mobile.data.TerminalScreen as Screen
+import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.*
@@ -74,8 +79,11 @@ internal class TerminalRetention {
     val lastSequence = mutableLongStateOf(0L)
     val error = mutableStateOf<String?>(null)
     val actionError = mutableStateOf<String?>(null)
+    val history = mutableStateOf<TerminalHistorySnapshot?>(null)
+    val inputController = TerminalInputController()
     var actionGeneration = 0L
     var attachGeneration = 0L
+    var historyGeneration = 0L
 }
 
 @Composable
@@ -94,7 +102,7 @@ internal fun TerminalScreen(repository: PALRepository, state: MobileState, activ
     var error by retained.error
     var actionError by retained.actionError
     var notice by remember { mutableStateOf<String?>(null) }
-    var history by remember { mutableStateOf<String?>(null) }
+    var history by retained.history
     var confirmStop by remember { mutableStateOf(false) }
     var ctrl by remember { mutableStateOf(false) }
     var alt by remember { mutableStateOf(false) }
@@ -102,17 +110,27 @@ internal fun TerminalScreen(repository: PALRepository, state: MobileState, activ
     // The field may include IME preedit text. Only this baseline has already reached the terminal.
     var committedField by remember { mutableStateOf("") }
     var size by remember { mutableStateOf(0 to 0) }
-    val pending = remember { mutableStateListOf<JsonObject>() }
-    var sending by remember { mutableStateOf(false) }
-    val clipboard = LocalClipboardManager.current
+    val clipboard = LocalClipboard.current
     val focus = remember { FocusRequester() }
     val measurer = rememberTextMeasurer()
     val style = terminalType
     val cell = remember(style) { measurer.measure("MMMMMMMMMM", style).size.let { (it.width / 10f) to it.height.toFloat() } }
-    fun setLease(value: TerminalLease?) {
+    fun clearInputEditor() {
+        field = TextFieldValue("")
+        committedField = ""
+        ctrl = false
+        alt = false
+    }
+    fun invalidateHistory() {
+        retained.historyGeneration++
+        history = null
+    }
+    fun setLease(value: TerminalLease?, forTerminalId: String = terminalId) {
         lease = value
-        retained.leaseTerminalId.value = if (value == null) "" else terminalId
-        if (value == null) lastSequence = 0
+        retained.leaseTerminalId.value = if (value == null) "" else forTerminalId
+        retained.inputController.bind(forTerminalId, value, state.desktop?.deviceId, retained.attachGeneration)
+        lastSequence = retained.inputController.lastSequence
+        clearInputEditor()
     }
     fun setLastSequence(value: Long) { lastSequence = value }
 
@@ -122,60 +140,114 @@ internal fun TerminalScreen(repository: PALRepository, state: MobileState, activ
     fun attach(id: String) = scope.launch {
         if (id.isEmpty()) return@launch
         val generation = ++retained.attachGeneration
-        runCatching { repository.request("terminal.attach", buildJsonObject { put("terminalId", id) }) as JsonObject }
-            .onSuccess { value ->
-                val apply = terminalId == id && retained.attachGeneration == generation
-                if (apply) {
-                    terminal = value.obj("terminal")
-                    screen = value.obj("screen")?.let { runCatching { TerminalFrames.snapshot(it) }.getOrNull() }
-                    if (lease != null && !terminalLeaseMatches(terminal, lease, state.desktop?.deviceId)) {
-                        setLease(null)
-                        pending.clear()
-                        actionError = actionError ?: strings.getString(R.string.terminal_typing_paused_because_control_changed_check_who_controls)
-                    }
-                    error = null
+        invalidateHistory()
+        try {
+            val value = repository.request("terminal.attach", buildJsonObject { put("terminalId", id) }) as JsonObject
+            val apply = terminalId == id && retained.attachGeneration == generation
+            if (apply) {
+                terminal = value.obj("terminal")
+                screen = value.obj("screen")?.let { runCatching { TerminalFrames.snapshot(it) }.getOrNull() }
+                if (lease != null && !terminalLeaseMatches(terminal, lease, state.desktop?.deviceId)) {
+                    setLease(null)
+                    actionError = actionError ?: strings.getString(R.string.terminal_typing_paused_because_control_changed_check_who_controls)
                 }
+                error = null
             }
-            .onFailure {
-                val apply = terminalId == id && retained.attachGeneration == generation
-                if (apply) error = it.message
-            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Throwable) {
+            val apply = terminalId == id && retained.attachGeneration == generation
+            if (apply) error = failure.message
+        }
     }
-    val controlling = terminalLeaseMatches(terminal, lease, state.desktop?.deviceId)
+    val controlling = terminalLeaseMatches(terminal, lease, state.desktop?.deviceId) &&
+        retained.inputController.active?.let { it.terminalId == terminalId && it.leaseId == lease?.leaseId && it.epoch == lease?.epoch && it.deviceId == state.desktop?.deviceId } == true
+    fun isOwnerCurrent(owner: TerminalLeaseIdentity): Boolean =
+        retained.terminalId.value == owner.terminalId &&
+            terminalLeaseMatches(retained.terminal.value, retained.lease.value, owner.deviceId) &&
+            retained.inputController.isCurrent(owner)
     val running = terminal?.str("state") in setOf("running", "starting")
     fun fit(): Pair<Int, Int> {
         val (width, height) = size
         return ((height / cell.second).toInt().coerceIn(8, 120)) to ((width / cell.first).toInt().coerceIn(20, 300))
     }
-    fun flush() {
-        if (sending || pending.isEmpty()) return
-        if (lease == null) return
-        sending = true
+    fun flush(owner: TerminalLeaseIdentity) {
+        if (!controlling || !retained.inputController.beginDrain(owner)) return
         scope.launch {
             try {
-                while (pending.isNotEmpty()) {
-                    val active = lease ?: break
-                    val batch = pending.take(64).toList(); repeat(batch.size) { pending.removeAt(0) }
-                    val sequence = lastSequence + 1
-                    val params = buildJsonObject { put("terminalId", terminalId); put("leaseId", active.leaseId); put("epoch", active.epoch); put("sequence", sequence); put("events", JsonArray(batch)) }
+                while (true) {
+                    val batch = retained.inputController.nextBatch(owner) ?: break
+                    val params = buildJsonObject {
+                        put("terminalId", batch.owner.terminalId)
+                        put("leaseId", batch.owner.leaseId)
+                        put("epoch", batch.owner.epoch)
+                        put("sequence", batch.sequence)
+                        put("events", JsonArray(batch.events))
+                    }
                     var attempts = 0
                     while (true) {
-                        val ok = runCatching { repository.request("terminal.input", params) }.isSuccess
-                        if (ok) { setLastSequence(sequence); break }
+                        if (!retained.inputController.isCurrent(owner)) return@launch
+                        val ok = try {
+                            repository.request("terminal.input", params)
+                            true
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Throwable) {
+                            false
+                        }
+                        if (!retained.inputController.isCurrent(owner)) return@launch
+                        if (ok) {
+                            if (retained.inputController.markAccepted(batch)) setLastSequence(retained.inputController.lastSequence)
+                            break
+                        }
                         // The acknowledgement is lost or refused: ask what the desktop accepted, never resend blindly.
-                        val status = runCatching { repository.request("terminal.inputStatus", buildJsonObject { put("terminalId", terminalId); put("leaseId", active.leaseId); put("epoch", active.epoch) }) as JsonObject }.getOrNull()
-                        val decision = status?.let { InputRecovery.decide(it, sequence) } ?: InputRecovery.Abandon(strings.getString(R.string.terminal_the_desktop_is_unreachable_check_the_screen_when))
+                        val status = try {
+                            repository.request("terminal.inputStatus", buildJsonObject {
+                                put("terminalId", batch.owner.terminalId)
+                                put("leaseId", batch.owner.leaseId)
+                                put("epoch", batch.owner.epoch)
+                            }) as JsonObject
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Throwable) {
+                            null
+                        }
+                        if (!retained.inputController.isCurrent(owner)) return@launch
+                        val decision = status?.let { InputRecovery.decide(it, batch.sequence) }
+                            ?: InputRecovery.Abandon(strings.getString(R.string.terminal_the_desktop_is_unreachable_check_the_screen_when))
                         when (decision) {
-                            InputRecovery.Accepted -> { setLastSequence(sequence); break }
-                            InputRecovery.Resend -> if (++attempts > 2) { pending.clear(); notice = strings.getString(R.string.terminal_typing_could_not_be_delivered_check_the_screen); return@launch }
-                            is InputRecovery.Abandon -> { pending.clear(); setLease(null); notice = decision.reason; return@launch }
+                            InputRecovery.Accepted -> {
+                                if (retained.inputController.markAccepted(batch)) setLastSequence(retained.inputController.lastSequence)
+                                break
+                            }
+                            InputRecovery.Resend -> if (++attempts > 2) {
+                                if (retained.inputController.clearPending(owner)) {
+                                    notice = strings.getString(R.string.terminal_typing_could_not_be_delivered_check_the_screen)
+                                }
+                                return@launch
+                            }
+                            is InputRecovery.Abandon -> {
+                                if (retained.inputController.abandon(owner)) {
+                                    setLease(null)
+                                    notice = decision.reason
+                                }
+                                return@launch
+                            }
                         }
                     }
                 }
-            } finally { sending = false }
+            } finally {
+                retained.inputController.finishDrain(owner)
+            }
         }
     }
-    fun send(event: JsonObject) { if (!controlling) { notice = strings.getString(R.string.terminal_take_control_to_type_here); return }; pending += event; flush() }
+    fun send(event: JsonObject, expectedOwner: TerminalLeaseIdentity? = retained.inputController.active) {
+        if (!controlling || expectedOwner == null || !retained.inputController.enqueue(expectedOwner, event)) {
+            if (!controlling) notice = strings.getString(R.string.terminal_take_control_to_type_here)
+            return
+        }
+        flush(expectedOwner)
+    }
     fun typed(text: String) {
         for (piece in text.split('\n').withIndex()) {
             if (piece.index > 0) send(TerminalKeys.key("enter"))
@@ -206,7 +278,7 @@ internal fun TerminalScreen(repository: PALRepository, state: MobileState, activ
                 if (!apply) return@success
                 val value = result as JsonObject
                 terminal = value.obj("terminal")
-                setLease(TerminalLease.from(value.obj("lease"))); setLastSequence(lease?.lastSequence ?: 0)
+                setLease(TerminalLease.from(value.obj("lease")), targetId)
                 error = null; actionError = null; notice = null; runCatching(after)
             },
             failure = { message ->
@@ -223,10 +295,13 @@ internal fun TerminalScreen(repository: PALRepository, state: MobileState, activ
                 val apply = retained.actionGeneration == generation
                 if (!apply) return@success
                 val value = result as JsonObject
+                retained.attachGeneration++
+                invalidateHistory()
                 terminal = value.obj("terminal")
-                terminalId = terminal?.str("id").orEmpty()
+                val createdId = terminal?.str("id").orEmpty()
+                terminalId = createdId
                 screen = value.obj("screen")?.let { runCatching { TerminalFrames.snapshot(it) }.getOrNull() }
-                setLease(TerminalLease.from(value.obj("lease"))); setLastSequence(lease?.lastSequence ?: 0)
+                setLease(TerminalLease.from(value.obj("lease")), createdId)
                 error = null; actionError = null; refreshList(); runCatching { focus.requestFocus() }
             },
             failure = { message ->
@@ -242,7 +317,7 @@ internal fun TerminalScreen(repository: PALRepository, state: MobileState, activ
         if (terminalId.isNotEmpty()) attach(terminalId)
     }
     LaunchedEffect(terminalId) {
-        history = null
+        if (history?.matches(terminalId, retained.attachGeneration) != true) invalidateHistory()
         if (terminalId.isEmpty()) { setLease(null); screen = null }
         // Creation installs the terminal and its lease before selecting it. Do not immediately erase that lease.
         else if (terminal?.str("id") != terminalId) { if (retained.leaseTerminalId.value != terminalId) setLease(null); screen = null; attach(terminalId) }
@@ -262,7 +337,6 @@ internal fun TerminalScreen(repository: PALRepository, state: MobileState, activ
                             val stillThisPhone = controller?.str("kind") == "device" && controller.str("deviceId") == state.desktop?.deviceId
                             if (!stillThisPhone) retained.actionGeneration++
                             setLease(null)
-                            pending.clear()
                             if (stillThisPhone) actionError = actionError ?: strings.getString(R.string.terminal_this_phones_input_lease_is_out_of_date)
                             else {
                                 actionError = null
@@ -271,7 +345,7 @@ internal fun TerminalScreen(repository: PALRepository, state: MobileState, activ
                         }
                     }
                 }
-                "terminal.removed" -> { terminals = terminals.filter { it.str("id") != data.str("id") }; if (data.str("id") == terminalId) { retained.actionGeneration++; retained.attachGeneration++; setLease(null); actionError = null; terminalId = ""; terminal = null; screen = null } }
+                "terminal.removed" -> { terminals = terminals.filter { it.str("id") != data.str("id") }; if (data.str("id") == terminalId) { retained.actionGeneration++; retained.attachGeneration++; invalidateHistory(); setLease(null); actionError = null; terminalId = ""; terminal = null; screen = null } }
             }
         }
     }
@@ -301,22 +375,40 @@ internal fun TerminalScreen(repository: PALRepository, state: MobileState, activ
                 ListItem(headlineContent = { Text(item.str("title").orEmpty()) }, supportingContent = { Text("${item.str("shell")} · ${item.str("cwd")} · ${terminalState(item.str("state"))}") },
                     // A terminal whose program has ended can leave the list; a running one is stopped first.
                     trailingContent = if (item.str("state") != "running" && state.supports("terminal.forget")) ({ TextButton({ scope.launch { runCatching { repository.mutate("terminal.forget", buildJsonObject { put("terminalId", item.str("id").orEmpty()) }) }.onSuccess { terminals = terminals.filter { it.str("id") != item.str("id") } }.onFailure { error = it.message } } }) { Text(stringResource(R.string.extras_terminal_forget)) } }) else null,
-                    modifier = Modifier.clickable { retained.actionGeneration++; retained.attachGeneration++; setLease(null); actionError = null; terminal = null; screen = null; terminalId = item.str("id").orEmpty() })
+                    modifier = Modifier.clickable { retained.actionGeneration++; retained.attachGeneration++; invalidateHistory(); setLease(null); actionError = null; terminal = null; screen = null; terminalId = item.str("id").orEmpty() })
             }
         }
         return
     }
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.padding(horizontal = PALLayout.tight), verticalAlignment = Alignment.CenterVertically) {
-            IconButton({ val detached = terminalId; retained.actionGeneration++; retained.attachGeneration++; scope.launch { runCatching { repository.mutate("terminal.detach", buildJsonObject { put("terminalId", detached) }) } }; setLease(null); actionError = null; terminalId = ""; terminal = null; screen = null; refreshList() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.terminal_all_terminals_this_one_keeps_running)) }
+            IconButton({ val detached = terminalId; retained.actionGeneration++; retained.attachGeneration++; invalidateHistory(); scope.launch { runCatching { repository.mutate("terminal.detach", buildJsonObject { put("terminalId", detached) }) } }; setLease(null); actionError = null; terminalId = ""; terminal = null; screen = null; refreshList() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, stringResource(R.string.terminal_all_terminals_this_one_keeps_running)) }
             Column(Modifier.weight(1f)) {
                 Text(current.str("title").orEmpty(), style = MaterialTheme.typography.titleSmall, maxLines = 1)
                 Text(stringResource(R.string.terminal_on_desktop_account, current.str("host").orEmpty(), current.str("shell").orEmpty(), terminalState(current.str("state"))) + (current.obj("foreground")?.str("name")?.takeIf { it != current.str("shell") }?.let { strings.getString(R.string.terminal_running, it) } ?: ""),
                     Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2)
             }
-            IconButton({ scope.launch { runCatching { repository.request("terminal.history", buildJsonObject { put("terminalId", terminalId); put("limit", 1000) }) as JsonObject }.onSuccess { value ->
-                history = value.array("lines").joinToString("\n") { line -> (line as? JsonArray)?.let { Screen.plain(TerminalFrames.line(it)) }.orEmpty() } + "\n" + (screen?.text() ?: "")
-            }.onFailure { error = it.message } } }) { Icon(Icons.Default.List, stringResource(R.string.terminal_history_and_copy)) }
+            IconButton({
+                val requestedTerminalId = terminalId
+                val requestedAttach = retained.attachGeneration
+                val requestedHistory = ++retained.historyGeneration
+                val capturedScreen = screen
+                scope.launch {
+                    try {
+                        val value = repository.read("terminal.history", buildJsonObject { put("terminalId", requestedTerminalId); put("limit", 1000) }) as JsonObject
+                        if (terminalId == requestedTerminalId && retained.attachGeneration == requestedAttach && retained.historyGeneration == requestedHistory) {
+                            val scrollback = value.array("lines").joinToString("\n") { line -> (line as? JsonArray)?.let { Screen.plain(TerminalFrames.line(it)) }.orEmpty() }
+                            history = TerminalHistorySnapshot(requestedTerminalId, requestedAttach, scrollback + "\n" + (capturedScreen?.text() ?: ""))
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Throwable) {
+                        if (terminalId == requestedTerminalId && retained.attachGeneration == requestedAttach && retained.historyGeneration == requestedHistory) {
+                            error = failure.message
+                        }
+                    }
+                }
+            }) { Icon(Icons.AutoMirrored.Filled.List, stringResource(R.string.terminal_history_and_copy)) }
             if (running) IconButton({ confirmStop = true }) { Icon(Icons.Default.Close, stringResource(R.string.terminal_stop_terminal)) }
         }
         (actionError ?: error ?: notice)?.let { Text(it, Modifier.padding(horizontal = PALLayout.groupGap), color = if (actionError != null || error != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall) }
@@ -346,8 +438,24 @@ internal fun TerminalScreen(repository: PALRepository, state: MobileState, activ
                         AssistChip({ send(TerminalKeys.key(name, (if (ctrl) TerminalKeys.CTRL else 0) or (if (alt) TerminalKeys.ALT else 0))); ctrl = false; alt = false }, { Text(label) })
                     }
                     AssistChip({ scope.launch { runCatching { repository.mutate("terminal.interrupt", buildJsonObject { put("terminalId", terminalId) }) }.onFailure { error = it.message } } }, { Text(stringResource(R.string.terminal_ctrl_c)) })
-                    AssistChip({ clipboard.getText()?.text?.takeIf { it.isNotEmpty() }?.let { send(TerminalKeys.paste(it.take(65536))) } }, { Text(stringResource(R.string.terminal_paste)) })
-                    if (state.supports("terminal.release")) AssistChip({ scope.launch { runCatching { repository.mutate("terminal.release", buildJsonObject { put("terminalId", terminalId) }) }.onSuccess { setLease(null) }.onFailure { error = it.message } } }, { Text(stringResource(R.string.extras_terminal_release)) })
+                    AssistChip({
+                        val owner = retained.inputController.active ?: return@AssistChip
+                        if (!isOwnerCurrent(owner)) return@AssistChip
+                        scope.launch {
+                            try {
+                                val clip = clipboard.getClipEntry()?.clipData ?: return@launch
+                                if (clip.itemCount == 0) return@launch
+                                val pasted = clip.getItemAt(0)?.text?.toString()?.takeIf { it.isNotEmpty() } ?: return@launch
+                                if (!isOwnerCurrent(owner)) return@launch
+                                send(TerminalKeys.paste(pasted.take(65536)), owner)
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Throwable) {
+                                // Ignore unreadable clipboard entries on user-initiated paste.
+                            }
+                        }
+                    }, { Text(stringResource(R.string.terminal_paste)) })
+                    if (state.supports("terminal.release")) AssistChip({ val releasing = terminalId; scope.launch { runCatching { repository.mutate("terminal.release", buildJsonObject { put("terminalId", releasing) }) }.onSuccess { if (terminalId == releasing) setLease(null) }.onFailure { if (terminalId == releasing) error = it.message } } }, { Text(stringResource(R.string.extras_terminal_release)) })
                 }
                 OutlinedTextField(field, { value ->
                     // Send committed prefix changes now, but keep the active IME preedit exclusively on the phone.
@@ -368,15 +476,20 @@ internal fun TerminalScreen(repository: PALRepository, state: MobileState, activ
             }
         }
     }
-    history?.let { text ->
-        ModalBottomSheet({ history = null }) {
+    history?.takeIf { it.matches(terminalId, retained.attachGeneration) }?.let { snapshot ->
+        ModalBottomSheet({ invalidateHistory() }) {
             Column(Modifier.fillMaxWidth().padding(PALLayout.groupGap)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(stringResource(R.string.terminal_history), Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                    TextButton({ if (!copyText(activity, strings.getString(R.string.terminal_history), text)) notice = strings.getString(R.string.copy_refused); history = null }) { Text(stringResource(R.string.terminal_copy_all)) }
+                    TextButton({
+                        if (snapshot.matches(terminalId, retained.attachGeneration)) {
+                            if (!copyText(activity, strings.getString(R.string.terminal_history), snapshot.text)) notice = strings.getString(R.string.copy_refused)
+                        }
+                        invalidateHistory()
+                    }) { Text(stringResource(R.string.terminal_copy_all)) }
                 }
                 Text(stringResource(R.string.terminal_select_any_part_to_copy_it_terminal_output), style = MaterialTheme.typography.bodySmall)
-                SelectionContainer(Modifier.heightIn(max = PALLayout.dialogBodyHeight)) { Text(text, Modifier.verticalScroll(rememberScrollState()).horizontalScroll(rememberScrollState()), style = style, softWrap = false) }
+                SelectionContainer(Modifier.heightIn(max = PALLayout.dialogBodyHeight)) { Text(snapshot.text, Modifier.verticalScroll(rememberScrollState()).horizontalScroll(rememberScrollState()), style = style, softWrap = false) }
             }
         }
     }

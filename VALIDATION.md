@@ -1,5 +1,30 @@
 # Validation record
 
+## PAL 2.1.0 — December 22, 2026
+
+Client audit remediation (`PAL-001`–`PAL-036`, tasks `T01`–`T28`) and version bump to desktop and Android source **2.1.0** (Android `versionCode 2001000`). Built and verified locally on CachyOS/Arch Linux with Qt 6.12.1 (`qt6-multimedia` + `qt6-multimedia-ffmpeg`), GCC 16.2.1, SoX_ng 14.8.0.1, Bubblewrap 0.13.1, Python 3.14.10, Google Chrome, JDK 17, and Android SDK build-tools 36.0.0.
+
+| Check | Result |
+| --- | --- |
+| `npm audit --omit=dev --json` and `npm audit --json` | Exit 0 on both; 0 vulnerabilities across runtime and full dependency graphs (dated disposition in [docs/REVIEW.md](docs/REVIEW.md)). |
+| `npm run typecheck`, `npx tsc -p tsconfig.mobile.json`, `node tools/mobile-contract.ts --check`, `node tools/check-avatar-catalog.ts`, `qmllint --unqualified disable -I qml qml/RemoteSettings.qml` | Exit 0; 0 errors, 24 avatars validated. |
+| `tools/build-node-addons.sh` and `npm run build` | Exit 0; all 112 CMake/Ninja targets built with 0 compiler warnings (all five ignored-return warnings in `tests/ui.cpp` resolved). |
+| Focused Node baseline (`fanout`, `wire`, `http-retry`, `time`) | 47 of 47 passed. |
+| Isolated Bubblewrap analysis & Code Lab (`PAL_REQUIRE_ISOLATION=1` on `analysis-session.test.ts`, `workbench-codelab.test.ts`, validated via `tools/ci-test-report.mjs --validate`) | 21 of 21 passed, 0 skipped. |
+| Full Node suite (`PAL_REQUIRE_ISOLATION=1`, `tests/*.test.ts`, validated via `tools/ci-test-report.mjs --validate`) | 1,600 passed, 0 failed, 9 skipped (2 optional authoring art, 5 virtual-desktop tests, 1 opt-in IndexTTS, 1 Tesseract OCR data). |
+| Virtual-desktop Node tests (`tools/test-virtual-desktop.sh env -u TZ ... tests/desktop.test.ts` and `tests/desktop-hyprland.test.ts`) | 6 of 6 and 2 of 2 passed. |
+| `tools/test-virtual-desktop.sh ctest --test-dir build --output-on-failure` | 6 of 6 passed (`avatar-registration`, `motion`, `avatar`, `avatar-software`, `avatar-catalog`, `qml`). |
+| Virtual Wayland `pal-ui-check`: `analysisSessionCells runsPaneFocusedAcceptance recordingPlaybackAndTranscript` (`PAL_REQUIRE_ISOLATION=1 PAL_REQUIRE_MULTIMEDIA=1`), `reviewTransitions reviewWorkflows reviewBrokerDisconnectMidTurn`, `workbenchAcceptance` | All passed, 0 skipped (validated via `tools/ci-test-report.mjs --validate`). |
+| Full offscreen `pal-ui-check` (127 non-review slots + `reviewSurfacesAtScale`) + targeted post-fix re-run (`searchSourcesForOneMessage deferredSendCapturesImmutableReviewedIntent`) | Initial sweep: 145 passed, 1 failed (`searchSourcesForOneMessage` exposed spurious `onReferencesChanged` cancellation), 8 live-compositor/Spotify skips. Post-fix re-run: 4 of 4 passed. |
+| Real headless Chrome browser companion (`node tools/browser-companion-check.ts --require-browser` + `tools/ci-test-report.mjs --validate --require-browser-result`) | Passed (`PASSED: paired, read, sent, answered, narrow and light, revoked.`), 0 console/page/CSP errors. |
+| Android JVM, lint, assemblies and SBOM (`:core:protocol:test :core:data:testDebugUnitTest :app:testDebugUnitTest :app:lintDebug :app:lintRelease :app:lintDev :app:assembleDebug :app:assembleDebugAndroidTest :app:assembleRelease :app:assembleDev`, `:app:mobileSbom`) | 189 of 189 JVM tests passed, 0 Kotlin warnings across all variants, all lints/APKs/SBOM succeeded; `app-dev.apk` 16 KiB aligned. |
+| Android instrumentation on disposable headless API 36 emulator (`:app:connectedDebugAndroidTest` run twice consecutively + R8 `app-dev.apk` cold launch) | 120 passed, 0 failed, 8 expected paired-desktop/screenshot skips on both runs (0 new skips across all 22 migrated Compose v2 tests); R8 dev APK launched cleanly. |
+| Android paired-broker checks on disposable API 36 emulator (`tools/mobile-paired-check.ts --pairing manual` and `--pairing network`) | 6 of 6 checkpoints reached, `PAIRED CHECK PASSED` on both (including required xAI Collections menu check in `OwnerScreensTest`). |
+| Android R8 upgrade & fresh UI pairing checks on disposable API 36 emulator (`tools/mobile-upgrade-check.ts` over published `2.0.2` APK `98cf9779…65e`, and `tools/mobile-ui-pairing-check.ts`) | Both passed (`UPGRADE CHECK PASSED`: same device signed in, draft/selection kept, default style rendered, 1 user row, 0 fatal exceptions; `UI PAIRING CHECK PASSED`: six words matched, signed in, app shell reached, 0 fatal exceptions). |
+| `tools/ci-test-report.mjs --validate` synthetic fixtures & workflow pin check | Rejected synthetic `SKIPPED`, `FAILED`, `EMPTY`, and `ABSENT` inputs; accepted complete passing fixture; all 10 `actions/upload-artifact` steps pinned to Node 24 `v7.0.2` (`cf430e030ddbb5b0abf93d22962f4752f3646cd9`). |
+
+Not run locally: GitHub-hosted Actions execution (runs on push), Android API 30 and API 35 emulator images (not installed locally; verified on API 36 plus 117/120 on API 37 where Android 17 prompts for `ACCESS_LOCAL_NETWORK`), and physical cellular + VPN (`palRequireCellular=true`) hardware checks.
+
 ## Graph extraction repairs — November 28, 2026
 
 Branch `audit/memory-2026-11-26` at 4522839, uncommitted, with the usage-limit work below. Node 26.13.1 ran every check. No provider was called: Claude's limits come from its structured-outputs documentation ("JSON Schema limitations" and "Schema complexity limits"), and `tests/memory-extraction.test.ts` holds PAL to them with fake endpoints that refuse what Claude refuses.

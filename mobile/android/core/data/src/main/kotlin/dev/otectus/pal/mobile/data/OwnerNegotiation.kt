@@ -13,8 +13,18 @@ import kotlinx.serialization.json.contentOrNull
 object OwnerNegotiation {
     const val FEATURE = "owner.policy.v1"
     const val OWNER = "owner"
-    /** What this client implements: owner policy, the remote Workbench, verified transfers, owner settings and terminals. */
-    val CLIENT_FEATURES = listOf(FEATURE, "workbench.remote.v1", "artifacts.transfer.v1", "settings.owner.v1", "terminal.v1", "provider.collections.v1", RealtimeAudioFrame.FEATURE)
+    /** What this client implements: owner policy, the remote Workbench, verified transfers, owner settings, terminals, collections, provider inference, provider bridge and realtime audio. */
+    val CLIENT_FEATURES = listOf(
+        FEATURE,
+        "workbench.remote.v1",
+        "artifacts.transfer.v1",
+        "settings.owner.v1",
+        "terminal.v1",
+        "provider.collections.v1",
+        "provider.inference.v1",
+        "provider.bridge.v1",
+        RealtimeAudioFrame.FEATURE,
+    )
     data class Negotiated(val role: String, val operations: Set<String>, val access: JsonObject?)
     fun parse(result: JsonObject): Negotiated? {
         val operations = (result["operations"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }?.toSet() ?: return null

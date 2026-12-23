@@ -9,7 +9,7 @@ PAL is a native desktop companion for Arch Linux and Hyprland. One window holds 
 
 The compact panel beside PAL, and the expanded workspace. The [screenshot gallery](screenshots/README.md) shows the rest; its conversations are scripted demo content.
 
-**Current version:** desktop and Android source **2.0.4** ([what changed](CHANGELOG.md#204---2026-12-20)). The published phone app is [PAL Mobile 2.0.2](#on-your-phone).
+**Current version:** desktop and Android source **2.1.0** ([what changed](CHANGELOG.md#210---2026-12-22)). The published phone app is [PAL Mobile 2.1.0](#on-your-phone).
 
 **Contents:** [What it does](#what-it-does) · [Install](#install) · [First steps](#first-steps) · [Conversations](#conversations) · [Workbench](#workbench) · [Research](#research-documents-and-recordings) · [Phone](#on-your-phone) · [Memory](#memory-and-web-search) · [Companion](#the-companion) · [Permissions](#permissions-and-privacy) · [Documentation](#documentation) · [Development](#development)
 
@@ -137,7 +137,7 @@ The panes are **Files**, **Preview**, **Changes**, **Images**, **Runs**, **Termi
 
 PAL Mobile continues your conversations, answers approvals, and, with full access, uses the Workbench and this computer's settings. It talks to your desktop over a network you choose, after you compare six words on both screens, with no account, relay or Google Play service in between. Its update check asks GitHub, and a push app is contacted only if you choose one. The images above show 2.0.2; [screenshots](screenshots/README.md#pal-mobile) has more.
 
-- [Download PAL Mobile 2.0.2 for Android](https://github.com/otectus/PAL/releases/download/mobile-dev-v2.0.2/pal-mobile-v2.0.2-dev.apk) · [release notes and checksums](https://github.com/otectus/PAL/releases/tag/mobile-dev-v2.0.2). It needs Android 11 or later. Installed over 2.0.0, it keeps the pairing and drafts.
+- [Download PAL Mobile 2.1.0 for Android](https://github.com/otectus/PAL/releases/download/mobile-dev-v2.1.0/pal-mobile-v2.1.0-dev.apk) · [release notes and checksums](https://github.com/otectus/PAL/releases/tag/mobile-dev-v2.1.0). It needs Android 11 or later. Installed over 2.0.2 or 2.0.0, it keeps the pairing and drafts.
 - Coming from Cere Mobile 0.1.5, open that APK and choose **Update**. The pairing and local data stay. The 0.1.5 update checker looks for the former repository name and can miss this release.
 - A desktop can also pair a web browser, off by default.
 

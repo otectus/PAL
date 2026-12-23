@@ -54,5 +54,66 @@ class TerminalClientTest {
         assertNull(OwnerNegotiation.parse(json("""{"role":"admin","operations":[]}""")))
         assertNull(OwnerNegotiation.parse(json("""{"role":"owner"}""")))
         assertTrue(OwnerNegotiation.FEATURE in OwnerNegotiation.CLIENT_FEATURES)
+        assertTrue("provider.collections.v1" in OwnerNegotiation.CLIENT_FEATURES)
+        assertTrue("provider.inference.v1" in OwnerNegotiation.CLIENT_FEATURES)
+        assertTrue("provider.bridge.v1" in OwnerNegotiation.CLIENT_FEATURES)
+        assertTrue(RealtimeAudioFrame.FEATURE in OwnerNegotiation.CLIENT_FEATURES)
+    }
+
+    @Test fun terminalInputControllerIsolatesLeasesSequencesAndRetiredDrains() {
+        val controller = TerminalInputController(maxBatchSize = 64)
+        val leaseA = TerminalLease("lease-a", epoch = 1, controllerRevision = "1", lastSequence = 3)
+        val ownerA = controller.bind("term-a", leaseA, "device-1", attachGeneration = 1)!!
+        assertTrue(controller.enqueue(ownerA, TerminalKeys.text("from-a-1")))
+        assertTrue(controller.enqueue(ownerA, TerminalKeys.text("from-a-2")))
+        assertTrue(controller.beginDrain(ownerA))
+        val batchA = controller.nextBatch(ownerA)!!
+        assertEquals("term-a", batchA.owner.terminalId)
+        assertEquals(4L, batchA.sequence)
+        assertEquals(2, batchA.events.size)
+
+        // Queue another batch on A while first acknowledgement is held, then detach and acquire B.
+        assertTrue(controller.enqueue(ownerA, TerminalKeys.text("unsent-a")))
+        controller.clear()
+        assertEquals(0, controller.pendingSize)
+        assertNull(controller.nextBatch(ownerA))
+
+        val leaseB = TerminalLease("lease-b", epoch = 1, controllerRevision = "1", lastSequence = 0)
+        val ownerB = controller.bind("term-b", leaseB, "device-1", attachGeneration = 2)!!
+        assertTrue(controller.enqueue(ownerB, TerminalKeys.text("from-b")))
+        assertTrue(controller.beginDrain(ownerB))
+
+        // Late acknowledgement, abandon and finishDrain from retired A coroutine must not touch B.
+        assertEquals(false, controller.markAccepted(batchA))
+        assertEquals(false, controller.abandon(ownerA))
+        assertEquals(false, controller.clearPending(ownerA))
+        controller.finishDrain(ownerA)
+        assertEquals(0L, controller.lastSequence)
+        assertTrue(controller.isDraining)
+
+        // B drains only its own event starting from its own sequence (1).
+        val batchB = controller.nextBatch(ownerB)!!
+        assertEquals("term-b", batchB.owner.terminalId)
+        assertEquals(1L, batchB.sequence)
+        assertEquals(listOf(TerminalKeys.text("from-b")), batchB.events)
+        assertTrue(controller.markAccepted(batchB))
+        assertEquals(1L, controller.lastSequence)
+        controller.finishDrain(ownerB)
+
+        // Re-acquiring a new lease on the SAME terminal ID also retires the prior lease generation.
+        val leaseB2 = TerminalLease("lease-b2", epoch = 2, controllerRevision = "2", lastSequence = 0)
+        val ownerB2 = controller.bind("term-b", leaseB2, "device-1", attachGeneration = 2)!!
+        assertEquals(false, controller.isCurrent(ownerB))
+        assertEquals(false, controller.enqueue(ownerB, TerminalKeys.text("stale-paste")))
+        assertTrue(controller.enqueue(ownerB2, TerminalKeys.text("fresh")))
+        assertTrue(controller.beginDrain(ownerB2))
+        assertEquals(1L, controller.nextBatch(ownerB2)!!.sequence)
+    }
+
+    @Test fun terminalHistorySnapshotMatchesOnlyItsOriginatingAttachment() {
+        val snapA = TerminalHistorySnapshot("term-a", attachGeneration = 1, text = "scrollback-a\nscreen-a")
+        assertTrue(snapA.matches("term-a", 1))
+        assertEquals(false, snapA.matches("term-b", 1))
+        assertEquals(false, snapA.matches("term-a", 2))
     }
 }

@@ -921,3 +921,20 @@ Extent below is the baseline's logical line count (`splitlines`); text entries m
 | `tools/stage-runtime.mjs` | Lines 1–12; Every locked production dependency resolution/copy/integrity/install-stage path |
 | `tools/stop-test-broker.ts` | Lines 1–6; All isolated runtime PID/socket stop/wait handling |
 | `tsconfig.json` | Lines 1–8; Every option and include boundary versus scripts/tests |
+
+## 2026-12-22 Locked Dependency Audit Disposition (PAL-010 / T02)
+
+Historical results above are preserved unchanged. On 2026-12-22, both `npm audit --omit=dev --json` and `npm audit --json` were executed against the locked `2.0.4` baseline (`a007f7be3f7e1da29cac6d692ccb90500f91d218`, where install logs previously summarized four advisories without attribution). The live registry scan reported 8 affected packages (1 critical, 4 high, 2 moderate, 1 low; identical in production and full graphs; all 8 were included in the staged production runtime via `tools/stage-runtime.mjs`):
+
+| Package | Baseline version | Affected range | Advisory IDs | Parent chain | Staged runtime | Resolution |
+| --- | --- | --- | --- | --- | --- | --- |
+| `cross-spawn` | `7.0.6` | `>=7.0.0 <7.1.1` | GHSA-ghv9-86vm-4v8m (critical), GHSA-m6qr-m48x-3xhh (high), GHSA-w3gc-668g-rf8f (high) | `@modelcontextprotocol/sdk@1.32.2` (`^7.0.5`) | Yes | Updated lockfile within existing range to `7.1.2`. |
+| `ws` | `8.22.0` | `>=8.0.0 <8.23.0` | GHSA-37g9-w4hg-h9qr (high) | Direct runtime dependency (`package.json`) | Yes | Updated direct pin to `8.23.4` (compatible minor release, non-major). |
+| `domutils` | `4.0.2` & `3.2.2` | `<=4.0.2` | GHSA-42h4-gpjh-8xhf (high), GHSA-67qx-9g9r-35qr (high), GHSA-qx47-vpjg-465w, GHSA-f3vc-4w2g-4762, GHSA-5pwf-qwq7-cwxj, GHSA-pvqx-4ghw-x6gp (moderate) | `linkedom@0.18.13` -> `css-select@7.0.0` (`^4.0.2`) and `htmlparser2@10.1.0` (`^3.2.2`) | Yes | Updated to `4.1.2` and added `overrides.domutils = "4.1.2"` so `htmlparser2@10.1.0` deduplicates onto `4.1.2` without forcing a major `linkedom` change. Verified ESM/CJS `htmlparser2` + `linkedom` parsing and web/document suites. |
+| `htmlparser2` | `10.1.0` | `3.4.0 - 10.1.0` (via `domutils`) | Transitive via `domutils` | `linkedom@0.18.13` | Yes | Cleared when `domutils` resolves to `4.1.2`. |
+| `linkedom` | `0.18.13` | `>=0.1.0` (via `htmlparser2`) | Transitive via `htmlparser2` -> `domutils` | Direct runtime dependency (`broker/web.ts`, `broker/artifacts/extract-worker.ts`) | Yes | Cleared when `domutils` resolves to `4.1.2`; `linkedom` remains `0.18.13`. |
+| `css-what` | `8.0.0` | `>=2.0.0 <8.1.0` | GHSA-4x64-245j-54h4, GHSA-2xp8-p559-r942, GHSA-9j36-46c5-8qff (moderate) | `linkedom@0.18.13` -> `css-select@7.0.0` (`^8.0.0`) | Yes | Updated lockfile within existing range to `8.1.0`. |
+| `semver` | `7.8.5` | `>=7.0.0 <7.8.6` | GHSA-rfgr-cjwv-66j6 (moderate) | `sharp@0.35.5` and `@azure/identity@4.14.1` -> `@azure/msal-node@7.2.3` -> `jsonwebtoken@9.0.3` | Yes | Updated lockfile within existing range to `7.8.6`. |
+| `hono` | `4.13.19` | `<4.13.26` | GHSA-fchq-xxfc-3c5m (low) | `@modelcontextprotocol/sdk@1.32.2` (`^4.11.4`) and `@hono/node-server@2.1.11` | Yes | Updated lockfile within existing range to `4.13.28`. |
+
+Post-resolution verification (`npm ci`, `npm audit --omit=dev --json`, `npm audit --json`): both exit `0` with `0` vulnerabilities across all severities (`info: 0, low: 0, moderate: 0, high: 0, critical: 0`). A dedicated desktop CI step now validates the audit evaluator on synthetic clean, advisory-bearing, missing and malformed JSON payloads before evaluating both live audit reports and failing on malformed/unavailable output or unresolved high/critical runtime advisories.

@@ -233,8 +233,9 @@ export class Router {
   draftAttachments(s:Session) {return (s.draftAttachments||[]).map(a=>({id:a.id,name:a.name.slice(0,120),kind:a.kind,mime:a.mime,size:a.size,sha256:a.sha256}));}
   session(device:Device,id:string) {
     this.require(device,'chat.read');
-    const s=this.core.store.sessions().find(s=>s.id===id&&this.inScope(device,s));
-    if(!s)throw remoteError('SCOPE_DENIED','Session is not available to this device.');return s;
+    const s=this.core.store.findSession(id);
+    if(!s||!this.inScope(device,s))throw remoteError('SCOPE_DENIED','Session is not available to this device.');
+    return s;
   }
   execution(device:Device,project?:Project):RemoteExecution {const role=this.role(device);return {deviceId:device.id,projectId:project?.id||'',scopeVersion:device.scopeVersion,...(device.lifetime==='until-revoked'?{lifetime:'until-revoked' as const}:{expiresAt:device.expiresAt}),role,...(role==='owner'?{profile:workingProfile(device.profile),profileRevision:device.profileRevision||'0'}:{}),caps:[...device.caps],categories:[...device.categories],scriptIds:[...device.scriptIds],memoryHosts:[...device.ollamaHosts||[]],apiProviders:[...device.apiProviders||[]],apiConnections:[...device.apiConnections||[]]};}
   /** Whether this phone may start or continue turns of this provider now, and the authority it needs. */
@@ -345,8 +346,9 @@ export class Router {
     const canAnswer=(this.owner(device)?ownerControlled(session):!!session.remote&&session.remote.deviceId===device.id&&session.effectivePolicy==='restricted')&&a.remoteAllow!==false&&(a.kind!=='image'||session.provider==='ollama'&&device.caps.includes('capture.preview'))&&(!provider||device.caps.includes('approvals.provider'));
     const parentSessionIds:string[]=[]; let owner=session;
     while(owner.parentId&&!parentSessionIds.includes(owner.parentId)) {
-      const parent=this.core.store.sessions().find(s=>s.id===owner.parentId&&this.inScope(device,s));
-      if(!parent)break;parentSessionIds.push(parent.id);owner=parent;
+      const parent=this.core.store.findSession(owner.parentId);
+      if(!parent||!this.inScope(device,parent))break;
+      parentSessionIds.push(parent.id);owner=parent;
     }
     const base={id:a.id,sessionId:a.sessionId,parentSessionIds,kind:a.kind,title:a.title,detail:a.detail,...(a.url?{url:a.url}:{}),...(a.nativeThreadId?{agentId:this.agentId(a.sessionId,a.nativeThreadId)}:{}),choices:a.choices,questions:a.questions||[],fields:a.fields||{},time:a.time,revision:'1',turnId:session.turnId||''};
     const large=Buffer.byteLength(JSON.stringify(base))>64000;

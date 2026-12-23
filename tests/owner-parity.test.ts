@@ -598,3 +598,64 @@ test('large model catalogs never keep a phone from connecting, and one is served
   f.core.rpc = rpc as any; await assert.rejects(f.core.rpc('provider.modelEndpoints', { provider: 'openai', model: 'a/b' }), /Only OpenRouter/);
   const observer = await fixture(t, 'observer'), limited = await connect(t, observer, null); assert.ok((await limited.request('owner.connections.modelEndpoints', { model: 'anthropic/claude' })).error);
 });
+
+test('T13 (PAL-011/PAL-012) Android CLIENT_FEATURES covers every implemented owner descriptor and negotiates inference, bridge and xAI collections accurately', async t => {
+  const kt = await readFile(new URL('../mobile/android/core/data/src/main/kotlin/dev/otectus/pal/mobile/data/OwnerNegotiation.kt', import.meta.url), 'utf8');
+  const declaredFeatures = new Set<string>(['owner.policy.v1', 'realtime.audio.v1']);
+  for (const match of kt.matchAll(/"([a-z0-9_.-]+\.v\d+)"/g)) declaredFeatures.add(match[1]);
+  const descriptorFeatures = new Set(Object.values(ownerOperations).map(op => op.feature).filter(Boolean));
+  for (const feature of descriptorFeatures) {
+    assert.ok(declaredFeatures.has(feature), `OwnerNegotiation.CLIENT_FEATURES must advertise ${feature}`);
+  }
+  assert.ok(declaredFeatures.has('provider.inference.v1'));
+  assert.ok(declaredFeatures.has('provider.bridge.v1'));
+  assert.ok(declaredFeatures.has('provider.collections.v1'));
+
+  // Owner with full Android feature set receives inference, bridge and xAI collections operations.
+  const f = await fixture(t, 'owner');
+  const full = await connect(t, f, [...declaredFeatures]);
+  for (const op of [
+    'owner.providerInference.run', 'owner.providerInference.mistralOcr',
+    'owner.providerBridge.chat', 'owner.providerBridge.embeddings', 'owner.providerBridge.status', 'owner.providerBridge.stop',
+    'owner.xaiCollections.list', 'owner.xaiCollections.attach', 'owner.xaiCollections.detach', 'owner.xaiCollections.delete',
+    'owner.xaiCollections.addDocument', 'owner.xaiCollections.removeDocument', 'owner.xaiCollections.create',
+  ]) {
+    assert.ok(full.welcome.operations.includes(op), `owner should receive ${op}`);
+  }
+
+  // Omitting provider.inference.v1 or provider.bridge.v1 withdraws only those operations.
+  full.ws.close(); await new Promise(r => setTimeout(r, 40));
+  const withoutInference = await connect(t, f, [...declaredFeatures].filter(x => x !== 'provider.inference.v1'));
+  assert.ok(!withoutInference.welcome.operations.includes('owner.providerInference.run'));
+  assert.ok(!withoutInference.welcome.operations.includes('owner.providerInference.mistralOcr'));
+  assert.ok(withoutInference.welcome.operations.includes('owner.providerBridge.status'));
+  assert.equal((await withoutInference.action('owner.providerInference.run', {
+    sessionId: randomUUID(), expectedSessionRevision: '0', expectedProjectRevision: '0',
+    connectionId: randomUUID(), connectionRevision: 1, task: 'feature-extraction', model: 'm',
+    inputs: { kind: 'text', value: 'hi' },
+  }, f)).error.code, 'SCOPE_DENIED');
+
+  withoutInference.ws.close(); await new Promise(r => setTimeout(r, 40));
+  const withoutBridge = await connect(t, f, [...declaredFeatures].filter(x => x !== 'provider.bridge.v1'));
+  assert.ok(!withoutBridge.welcome.operations.includes('owner.providerBridge.status'));
+  assert.ok(!withoutBridge.welcome.operations.includes('owner.providerBridge.stop'));
+  assert.ok(withoutBridge.welcome.operations.includes('owner.providerInference.run'));
+  assert.equal((await withoutBridge.request('owner.providerBridge.status', { connectionId: randomUUID() })).error.code, 'SCOPE_DENIED');
+
+  // Legacy (no client.features), limited, and observer never receive owner inference/bridge/collections.
+  withoutBridge.ws.close(); await new Promise(r => setTimeout(r, 40));
+  const legacy = await connect(t, f, null);
+  assert.ok(!legacy.welcome.operations.includes('owner.providerInference.run'));
+  assert.ok(!legacy.welcome.operations.includes('owner.providerBridge.status'));
+  assert.ok(!legacy.welcome.operations.includes('owner.xaiCollections.list'));
+
+  const lim = await fixture(t, 'limited'), limClient = await connect(t, lim, [...declaredFeatures]);
+  assert.ok(!limClient.welcome.operations.includes('owner.providerInference.run'));
+  assert.ok(!limClient.welcome.operations.includes('owner.providerBridge.status'));
+  assert.ok(!limClient.welcome.operations.includes('owner.xaiCollections.list'));
+
+  const obs = await fixture(t, 'observer'), obsClient = await connect(t, obs, [...declaredFeatures]);
+  assert.ok(!obsClient.welcome.operations.includes('owner.providerInference.run'));
+  assert.ok(!obsClient.welcome.operations.includes('owner.providerBridge.status'));
+  assert.ok(!obsClient.welcome.operations.includes('owner.xaiCollections.list'));
+});

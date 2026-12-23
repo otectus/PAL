@@ -4,30 +4,53 @@ import type { Source } from '../types.ts';
 /** Handles split UTF-8, CRLF, comments, heartbeats and multiline SSE data. */
 export async function consumeProviderSse(response: Response, receive: (value: any) => void, tick: () => void = () => {}, limit = 8 * 1024 * 1024) {
   if (!response.body) throw new Error('The provider returned an empty stream');
-  const decoder = new TextDecoder(); let buffer = '', data: string[] = [], size = 0;
-  const dispatch = () => {
-    if (!data.length) return;
+  const decoder = new TextDecoder();
+  const reader = response.body.getReader();
+  let buffer = '', data: string[] = [], size = 0, eof = false;
+  const dispatch = (): boolean => {
+    if (!data.length) return false;
     const raw = data.join('\n'); data = [];
-    if (raw === '[DONE]') return;
+    if (raw === '[DONE]') return true;
     let value: any;
     try { value = JSON.parse(raw); } catch { throw new Error('The provider returned invalid stream data'); }
     receive(value);
+    return false;
   };
-  const line = (raw: string) => {
+  const line = (raw: string): boolean => {
     const value = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
-    if (!value) dispatch();
-    else if (value.startsWith('data:')) data.push(value.slice(5).replace(/^ /, ''));
+    if (!value) return dispatch();
+    if (value.startsWith('data:')) data.push(value.slice(5).replace(/^ /, ''));
+    return false;
   };
-  for await (const chunk of response.body) {
-    tick(); size += chunk.length;
-    if (size > limit) throw new Error('API reply exceeded the size limit');
-    buffer += decoder.decode(chunk, { stream: true });
-    let end: number;
-    while ((end = buffer.indexOf('\n')) >= 0) { line(buffer.slice(0, end)); buffer = buffer.slice(end + 1); }
+  try {
+    for (;;) {
+      const { done, value: chunk } = await reader.read();
+      if (done) { eof = true; break; }
+      tick(); size += chunk.length;
+      if (size > limit) throw new Error('API reply exceeded the size limit');
+      buffer += decoder.decode(chunk, { stream: true });
+      let end: number;
+      while ((end = buffer.indexOf('\n')) >= 0) {
+        const terminal = line(buffer.slice(0, end));
+        buffer = buffer.slice(end + 1);
+        if (terminal) {
+          buffer = '';
+          data = [];
+          return;
+        }
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer) {
+      if (line(buffer)) return;
+    }
+    dispatch();
+  } finally {
+    if (!eof) {
+      try { await reader.cancel(); } catch {}
+    }
+    try { reader.releaseLock(); } catch {}
   }
-  buffer += decoder.decode();
-  if (buffer) line(buffer);
-  dispatch();
 }
 
 export type ProviderCitation = Source & {

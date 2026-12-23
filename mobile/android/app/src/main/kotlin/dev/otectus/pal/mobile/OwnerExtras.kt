@@ -20,6 +20,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.fragment.app.FragmentActivity
 import dev.otectus.pal.mobile.data.MobileState
 import dev.otectus.pal.mobile.data.PALRepository
+import dev.otectus.pal.mobile.data.providerConnections
 import dev.otectus.pal.mobile.data.traits
 import dev.otectus.pal.mobile.protocol.Session
 import kotlinx.coroutines.CancellationException
@@ -314,6 +315,12 @@ internal fun ConnectionModels(repository: PALRepository, connectionId: String, f
 /** One short request through the LiteLLM bridge, so a deployment can be checked without starting a conversation. */
 @Composable
 internal fun BridgeTest(repository: PALRepository, state: MobileState, activity: FragmentActivity, connection: JsonObject, dismiss: () -> Unit) {
+    val canChat = state.supports("owner.providerBridge.chat")
+    val canEmbed = state.supports("owner.providerBridge.embeddings")
+    if (!canChat && !canEmbed) {
+        LaunchedEffect(Unit) { dismiss() }
+        return
+    }
     val strings = LocalResources.current
     val scope = rememberCoroutineScope()
     var model by rememberSaveable { mutableStateOf("") }
@@ -321,16 +328,23 @@ internal fun BridgeTest(repository: PALRepository, state: MobileState, activity:
     var result by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var busy by remember { mutableStateOf(false) }
+    val connectionId = connection.str("id").orEmpty()
+    val initialRevision = connection.int("revision")?.toLong() ?: 1L
+    val liveConnection = state.providerConnections(connection.str("kind") ?: "litellm").firstOrNull { it.id == connectionId }
+    var reviewedRevision by remember(connectionId) { mutableStateOf(liveConnection?.revision ?: initialRevision) }
+    val revisionChanged = liveConnection != null && liveConnection.revision != reviewedRevision
     val session = state.sessions.firstOrNull { it.id == state.selectedSessionId }
     val project = session?.let { current -> state.projects.firstOrNull { it.id == current.projectId } }
     fun send(embed: Boolean) {
+        val method = if (embed) "owner.providerBridge.embeddings" else "owner.providerBridge.chat"
+        if (!state.supports(method) || revisionChanged) return
         val current = session ?: return
         busy = true; error = null; result = null
         scope.launch {
             try {
-                val reply = signed(activity, repository, if (embed) "owner.providerBridge.embeddings" else "owner.providerBridge.chat", buildJsonObject {
+                val reply = signed(activity, repository, method, buildJsonObject {
                     put("sessionId", current.id); put("expectedSessionRevision", current.configRevision); put("expectedProjectRevision", project?.revision ?: "0")
-                    put("connectionId", connection.str("id").orEmpty()); put("connectionRevision", connection.int("revision") ?: 1); put("model", model.trim())
+                    put("connectionId", connectionId); put("connectionRevision", reviewedRevision); put("model", model.trim())
                     if (embed) put("input", JsonArray(listOf(JsonPrimitive(text)))) else put("messages", JsonArray(listOf(buildJsonObject { put("role", "user"); put("content", text) })))
                 }, strings.getString(R.string.extras_bridge_action, connection.str("name").orEmpty())) as JsonObject
                 result = reply.int("dimension")?.let { strings.getString(R.string.extras_bridge_vector, it) } ?: reply.str("text") ?: reply.toString().take(2000)
@@ -340,11 +354,15 @@ internal fun BridgeTest(repository: PALRepository, state: MobileState, activity:
     ToolDialog(stringResource(R.string.extras_bridge_title, connection.str("name").orEmpty()), dismiss, busy = busy, error = error) {
         Text(stringResource(R.string.extras_bridge_hint), style = MaterialTheme.typography.bodySmall)
         if (session == null) Text(stringResource(R.string.extras_bridge_conversation), color = MaterialTheme.colorScheme.tertiary)
-        ModelField(model, { model = it }, stringResource(R.string.extras_bridge_model), modelSource(repository, state, connection.str("kind") ?: "litellm", connectionId = connection.str("id").orEmpty()))
+        if (revisionChanged) {
+            Text("The bridge account changed on the desktop (revision ${liveConnection!!.revision}). Review the updated account before running.", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            TextButton({ reviewedRevision = liveConnection.revision; error = null }) { Text("Accept updated revision ${liveConnection.revision}") }
+        }
+        ModelField(model, { model = it }, stringResource(R.string.extras_bridge_model), modelSource(repository, state, connection.str("kind") ?: "litellm", connectionId = connectionId))
         OutlinedTextField(text, { text = it.take(2000) }, Modifier.fillMaxWidth(), label = { Text(stringResource(R.string.extras_bridge_text)) })
         FlowRow(horizontalArrangement = Arrangement.spacedBy(PALLayout.small)) {
-            Button({ send(false) }, enabled = !busy && session != null && model.isNotBlank() && text.isNotBlank()) { Text(stringResource(R.string.extras_bridge_chat)) }
-            OutlinedButton({ send(true) }, enabled = !busy && session != null && model.isNotBlank() && text.isNotBlank()) { Text(stringResource(R.string.extras_bridge_embed)) }
+            if (canChat) Button({ send(false) }, enabled = !busy && !revisionChanged && session != null && model.isNotBlank() && text.isNotBlank()) { Text(stringResource(R.string.extras_bridge_chat)) }
+            if (canEmbed) OutlinedButton({ send(true) }, enabled = !busy && !revisionChanged && session != null && model.isNotBlank() && text.isNotBlank()) { Text(stringResource(R.string.extras_bridge_embed)) }
         }
         result?.let { Text(it, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall) }
     }

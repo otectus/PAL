@@ -118,6 +118,7 @@
         <item quantity="one">%1$d message queued · will send after this turn</item>
         <item quantity="other">%1$d messages queued · will send after this turn</item>
     </plurals>
+    <string name="conversation_catalog_stalled">Some older conversations could not be loaded yet. Tap Load more to try again.</string>
     <string name="conversation_queue_hint">You can send another message; it will run after this turn.</string>
     <string name="conversation_desktop_turn_hint">This turn was started on the desktop, where its follow-ups queue. Wait for it to finish, or Stop it, then send from here.</string>
     <string name="conversation_provider_busy_hint">%1$s takes one message at a time. Wait for this turn to finish, or Stop it, then send.</string>

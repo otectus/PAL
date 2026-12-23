@@ -4,6 +4,19 @@ This is a development implementation of the mobile plan, not a claim that every 
 
 The current paired harness records the SHA-256 of each installed application and instrumentation APK returned by Android's package manager, including split APKs. The base APK digests are also available as `apkSha256` and `testApkSha256` in `summary.json`.
 
+## PAL Mobile 2.1.0 (2001000, 2026-12-22)
+
+What changed is in the [release notes](RELEASE-NOTES.md) and the [changelog](../../CHANGELOG.md); the operations are in the [feature matrix](../FEATURE-MATRIX.md). The published APK is the 2.1.0 development snapshot ([release](https://github.com/otectus/PAL/releases/tag/mobile-dev-v2.1.0)), checked on 2026-12-22 with `tools/mobile-upgrade-check.ts` (over the published 2.0.2 APK `98cf9779…65e`) and `tools/mobile-ui-pairing-check.ts` on an API 36 emulator; both passed. Validation of the 2.1.0 (`2001000`) source locally with JDK 17 and Android SDK build-tools 36.0.0:
+
+- `node tools/mobile-contract.ts --check`, `npx tsc -p tsconfig.mobile.json`, and the Node suite: passed ([VALIDATION.md](../../VALIDATION.md)).
+- `./gradlew --no-daemon :core:protocol:test :core:data:testDebugUnitTest :app:testDebugUnitTest :app:lintDebug :app:lintRelease :app:lintDev :app:assembleDebug :app:assembleDebugAndroidTest :app:assembleRelease :app:assembleDev` and `:app:mobileSbom`: passed. 189 unit tests (protocol, data, app), 0 failures, 0 Kotlin compiler warnings across main and instrumentation sources; lint 0 errors on all three variants (47, 46, and 46 warnings); `app-dev.apk` (`dev.otectus.cere.mobile.debug`, versionCode `2001000`, versionName `2.1.0`) passes 16 KiB `zipalign -c -P 16 4`, verifies against dev signing cert `3aac29551b21d4d295e500a7c9c6ef3697e9877c270e5056282f844cad73562b`, and has SHA-256 `a95af5cf7db849b896d3ba4956d5b052a38f72809492be7f6f0b19f8c9dcabf4`.
+- `:app:connectedDebugAndroidTest` on a disposable headless API 36 emulator (run twice consecutively): 120 passed, 0 failed, 8 expected skips (7 paired-desktop tests and 1 screenshot-only test) on both runs; R8 `app-dev.apk` cold launch passed.
+- `node tools/mobile-paired-check.ts --pairing manual` and `--pairing network` on the disposable API 36 emulator: passed, 6 of 6 checkpoints each (including the required xAI Collections menu check in `OwnerScreensTest`).
+- `node tools/mobile-upgrade-check.ts --old-apk pal-mobile-v2.0.2-dev.apk --candidate-apk mobile/android/app/build/outputs/apk/dev/app-dev.apk` on API 36: passed (`sameDeviceSignedIn: true`, `draftAndSelectionKept: true`, `defaultStyleRendered: true`, `userRowsForTheSend: 1`, `fatalExceptions: 0`, `processAlive: true`).
+- `node tools/mobile-ui-pairing-check.ts --apk mobile/android/app/build/outputs/apk/dev/app-dev.apk` on API 36: passed (`wordsMatched: true`, `signedIn: true`, `appShell: true`, `fatalExceptions: 0`, `processAlive: true`).
+
+Not covered locally: API 30 and API 35 emulator images (not installed on this host; CI runs them), physical cellular + VPN (`palRequireCellular=true`) hardware checks, and everything under [External release gates](#external-release-gates-still-required).
+
 ## PAL Mobile 2.0.2 (2000002, 2026-11-24)
 
 What changed is in the [release notes](RELEASE-NOTES.md) and the [changelog](../../CHANGELOG.md); the operations are in the [feature matrix](../FEATURE-MATRIX.md). The published APK is the 2.0.2 development snapshot ([release](https://github.com/otectus/PAL/releases/tag/mobile-dev-v2.0.2)), built from `539c89c` and checked on 2026-11-24 with `tools/mobile-upgrade-check.ts` (over the published 2.0.0) and `tools/mobile-ui-pairing-check.ts` on Android 11 and 15 emulators; all four passed. Validation of the published source, with JDK 17.0.21:

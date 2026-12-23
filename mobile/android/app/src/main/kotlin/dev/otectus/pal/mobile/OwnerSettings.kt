@@ -432,10 +432,13 @@ private fun KeysSection(repository: PALRepository, state: MobileState, activity:
             }
             row.str("id")?.let { ConnectionModels(repository, it, failure) }
             if (state.supports("owner.connections.check")) TextButton({ checking = row }) { Text(stringResource(R.string.care_check)) }
-            if (row.str("kind") == "litellm" && row.str("variant") == "bridge") Row(horizontalArrangement = Arrangement.spacedBy(PALLayout.small), verticalAlignment = Alignment.CenterVertically) {
-                if (state.supports("owner.providerBridge.chat")) { var testing by rememberSaveable(row.str("id")) { mutableStateOf(false) }; TextButton({ testing = true }) { Text(stringResource(R.string.extras_bridge_test)) }; if (testing) BridgeTest(repository, state, activity, row) { testing = false } }
-                TextButton({ scope.launch { ownerCall { repository.request("owner.providerBridge.status", buildJsonObject { put("connectionId", row.str("id")) }) as JsonObject }.onSuccess { result -> bridgeStatus = bridgeStatus + (row.str("id").orEmpty() to if (result.isTrue("running")) "Running · ${result.str("version") ?: "LiteLLM"}" else result.str("error").orEmpty().ifBlank { "Unavailable" }) }.onFailure { failure(it.message.orEmpty()) } } }) { Text("Start / test bridge") }
-                TextButton({ scope.launch { ownerCall { repository.mutate("owner.providerBridge.stop", buildJsonObject { put("connectionId", row.str("id")) }) }.onSuccess { bridgeStatus = bridgeStatus + (row.str("id").orEmpty() to "Stopped") }.onFailure { failure(it.message.orEmpty()) } } }) { Text("Stop") }
+            val canBridgeTest = state.supports("owner.providerBridge.chat") || state.supports("owner.providerBridge.embeddings")
+            val canBridgeStatus = state.supports("owner.providerBridge.status")
+            val canBridgeStop = state.supports("owner.providerBridge.stop")
+            if (row.str("kind") == "litellm" && row.str("variant") == "bridge" && (canBridgeTest || canBridgeStatus || canBridgeStop)) Row(horizontalArrangement = Arrangement.spacedBy(PALLayout.small), verticalAlignment = Alignment.CenterVertically) {
+                if (canBridgeTest) { var testing by rememberSaveable(row.str("id")) { mutableStateOf(false) }; TextButton({ testing = true }) { Text(stringResource(R.string.extras_bridge_test)) }; if (testing) BridgeTest(repository, state, activity, row) { testing = false } }
+                if (canBridgeStatus) TextButton({ scope.launch { ownerCall { repository.read("owner.providerBridge.status", buildJsonObject { put("connectionId", row.str("id")) }) as JsonObject }.onSuccess { result -> bridgeStatus = bridgeStatus + (row.str("id").orEmpty() to if (result.isTrue("running")) "Running · ${result.str("version") ?: "LiteLLM"}" else result.str("error").orEmpty().ifBlank { "Unavailable" }) }.onFailure { failure(it.message.orEmpty()) } } }) { Text("Start / test bridge") }
+                if (canBridgeStop) TextButton({ scope.launch { ownerCall { repository.mutate("owner.providerBridge.stop", buildJsonObject { put("connectionId", row.str("id")) }) }.onSuccess { bridgeStatus = bridgeStatus + (row.str("id").orEmpty() to "Stopped") }.onFailure { failure(it.message.orEmpty()) } } }) { Text("Stop") }
                 bridgeStatus[row.str("id")].takeIf { !it.isNullOrBlank() }?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
             }
         }

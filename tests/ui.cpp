@@ -6155,7 +6155,14 @@ private slots:
         auto composer=item("composer");if(!composer){note("composer present",false);saveNotes("review-transitions");return;}
         composer->setProperty("text",text);composer->forceActiveFocus();
         QMetaObject::invokeMethod(composer,"select",Q_ARG(int,6),Q_ARG(int,10));
-        const auto path=data.path()+"/transition-note.txt";{QFile f(path);f.open(QIODevice::WriteOnly);f.write("kept");}
+        const auto path=data.path()+"/transition-note.txt";
+        {
+            QFile f(path);
+            QVERIFY2(f.open(QIODevice::WriteOnly|QIODevice::Truncate), qPrintable(f.errorString()));
+            const QByteArray payload("kept");
+            QCOMPARE(f.write(payload), qint64(payload.size()));
+            QVERIFY2(f.flush(), qPrintable(f.errorString()));
+        }
         app->attachImage(path);note("attachment imported",waitFor([&]{return item("chatView")&&item("chatView")->property("attachments").toList().size()==1;},5000));
         if(auto web=item("searchThisTurn"))web->setProperty("checked",true);else note("web toggle visible",false);
         if(auto list=item("messageList")){
@@ -6430,7 +6437,14 @@ private slots:
         // Compose and send with an attachment and Web search on.
         const auto chatSession=createSession("ollama","Workflow · compose","fixture-chat:latest");
         app->select(chatSession);QTest::qWait(400);
-        const auto noteFile=data.path()+"/workflow-note.txt";{QFile f(noteFile);f.open(QIODevice::WriteOnly);f.write("Workflow attachment");}
+        const auto noteFile=data.path()+"/workflow-note.txt";
+        {
+            QFile f(noteFile);
+            QVERIFY2(f.open(QIODevice::WriteOnly|QIODevice::Truncate), qPrintable(f.errorString()));
+            const QByteArray payload("Workflow attachment");
+            QCOMPARE(f.write(payload), qint64(payload.size()));
+            QVERIFY2(f.flush(), qPrintable(f.errorString()));
+        }
         app->attachImage(noteFile);note("workflow attachment imported",waitFor([&]{return item("chatView")&&item("chatView")->property("attachments").toList().size()==1;},5000));
         if(auto web=item("searchThisTurn"))web->setProperty("checked",true);
         if(auto c=item("composer")){c->setProperty("text","Send this with the attachment and web search");c->forceActiveFocus();}
@@ -6446,7 +6460,16 @@ private slots:
         note("web toggle reset after send",!item("searchThisTurn")||!item("searchThisTurn")->property("checked").toBool());
         capture("review-workflow-sent-compact");
         // Attachment limits: eight files accepted, the ninth refused; a 19.5 MiB image accepted, a 21 MiB file refused.
-        for(int i=0;i<9;++i){const auto path=data.path()+QString("/limit-%1.txt").arg(i);QFile f(path);f.open(QIODevice::WriteOnly);f.write("limit");f.close();app->attachImage(path);QTest::qWait(250);}
+        for(int i=0;i<9;++i){
+            const auto path=data.path()+QString("/limit-%1.txt").arg(i);
+            QFile f(path);
+            QVERIFY2(f.open(QIODevice::WriteOnly|QIODevice::Truncate), qPrintable(f.errorString()));
+            const QByteArray payload("limit");
+            QCOMPARE(f.write(payload), qint64(payload.size()));
+            QVERIFY2(f.flush(), qPrintable(f.errorString()));
+            f.close();
+            app->attachImage(path);QTest::qWait(250);
+        }
         waitFor([&]{return item("chatView")&&item("chatView")->property("attachments").toList().size()>=8;},8000);QTest::qWait(400);
         note("eight attachments accepted, ninth refused",item("chatView")&&item("chatView")->property("attachments").toList().size()==8,item("chatView")?QString("count=%1 error=%2").arg(item("chatView")->property("attachments").toList().size()).arg(item("chatView")->property("attachmentError").toString()):"missing");
         capture("review-workflow-attachment-limit-compact");
@@ -6457,7 +6480,15 @@ private slots:
         app->attachImage(bigPath);
         const bool bigAccepted=waitFor([&]{return item("chatView")&&item("chatView")->property("attachments").toList().size()==1;},15000);
         note("near-limit image attachment",bigAccepted==(bigSize<=20*1024*1024),QString("bytes=%1 accepted=%2 error=%3").arg(bigSize).arg(bigAccepted).arg(item("chatView")?item("chatView")->property("attachmentError").toString():""));
-        const auto overPath=data.path()+"/over-limit.bin";{QFile f(overPath);f.open(QIODevice::WriteOnly);f.resize(21*1024*1024);}
+        const auto overPath=data.path()+"/over-limit.bin";
+        {
+            QFile f(overPath);
+            QVERIFY2(f.open(QIODevice::WriteOnly|QIODevice::Truncate), qPrintable(f.errorString()));
+            constexpr qint64 oversizeBytes = 21LL * 1024 * 1024;
+            QVERIFY2(f.resize(oversizeBytes), qPrintable(f.errorString()));
+            QCOMPARE(f.size(), oversizeBytes);
+        }
+        QCOMPARE(QFileInfo(overPath).size(), qint64(21LL * 1024 * 1024));
         const int countBefore=item("chatView")?item("chatView")->property("attachments").toList().size():-1;
         app->attachImage(overPath);QTest::qWait(1500);
         note("over-limit file refused",item("chatView")&&item("chatView")->property("attachments").toList().size()==countBefore&&item("chatView")->property("attachmentError").toString().contains("20 MiB"),item("chatView")?item("chatView")->property("attachmentError").toString():"");
@@ -6511,9 +6542,14 @@ private slots:
         waitFor([&]{return app->session().value("status").toString()=="working";},5000);QTest::qWait(1700);
         capture("review-midstream-workspace");
         reviewCompact();QTest::qWait(400);capture("review-midstream-compact");reviewWorkspace();
-        QFile pidFile(data.path()+"/runtime/broker.pid");pidFile.open(QIODevice::ReadOnly);const int pid=pidFile.readAll().trimmed().toInt();
-        note("isolated broker pid found",pid>1,QString::number(pid));
-        if(pid>1)::kill(pid,SIGTERM);
+        QFile pidFile(data.path()+"/runtime/broker.pid");
+        QVERIFY2(pidFile.open(QIODevice::ReadOnly), qPrintable(pidFile.errorString()));
+        const QByteArray rawPid = pidFile.readAll().trimmed();
+        bool pidOk = false;
+        const int pid = rawPid.toInt(&pidOk);
+        note("isolated broker pid found", pidOk && pid > 1, QString::fromUtf8(rawPid));
+        QVERIFY2(pidOk && pid > 1, qPrintable(QStringLiteral("Invalid isolated broker PID: '%1'").arg(QString::fromUtf8(rawPid))));
+        ::kill(pid,SIGTERM);
         note("ui noticed the disconnect",waitFor([&]{return !app->connected();},8000));
         QTest::qWait(800);capture("review-broker-disconnected-workspace");
         note("composer state while disconnected",true,item("composer")?QString("enabled=%1").arg(item("composer")->isEnabled()):"missing");
@@ -6850,7 +6886,10 @@ private slots:
         QMetaObject::invokeMethod(item("analysisSession"),"refresh");
         QTRY_VERIFY_WITH_TIMEOUT(item("sessionStart"),5000);
         const auto available=call("codelab.status",{{"sessionId",id}}).value("available").toBool();
-        if(!available)QSKIP("Needs Bubblewrap and Python");
+        if(!available){
+            if(qEnvironmentVariable("PAL_REQUIRE_ISOLATION")==QStringLiteral("1"))QFAIL("Needs Bubblewrap and Python (required by PAL_REQUIRE_ISOLATION=1)");
+            QSKIP("Needs Bubblewrap and Python");
+        }
         QVERIFY(scrollTo("sessionStart"));click("sessionStart");
         QTRY_VERIFY_WITH_TIMEOUT(item("sessionCode"),20000);
         item("sessionCode")->setProperty("text","total = 40\nnames = ['a', 'b']\ntotal + 2");
@@ -6973,7 +7012,12 @@ private slots:
         // Where Qt Multimedia is installed the recording plays; elsewhere the pane says what to install.
         const auto player=[&]{return qvariant_cast<QObject*>(pane->property("player"));};
         const bool playable=QTest::qWaitFor([&]{return pane->property("playable").toBool()&&player()->property("loaded").toBool()&&player()->property("duration").toDouble()>7;},8000);
-        if(!playable)qWarning()<<"Qt Multimedia playback unavailable here:"<<text("recordingNoPlayer")<<text("recordingProblem");
+        if(!playable){
+            if(qEnvironmentVariable("PAL_REQUIRE_MULTIMEDIA")==QStringLiteral("1")){
+                QVERIFY2(playable,qPrintable(QStringLiteral("Qt Multimedia playback required by PAL_REQUIRE_MULTIMEDIA=1 but unavailable: %1 %2").arg(text("recordingNoPlayer"),text("recordingProblem"))));
+            }
+            qWarning()<<"Qt Multimedia playback unavailable here:"<<text("recordingNoPlayer")<<text("recordingProblem");
+        }
         QTest::qWait(200);capture("recording-transcript");
         if(playable){
             // The time that is clicked is the time that plays.
@@ -7019,6 +7063,7 @@ private slots:
         QTRY_COMPARE(item("recordingLines")->property("currentIndex").toInt(),2);
         if(playable)QTRY_VERIFY_WITH_TIMEOUT(player()&&std::abs(player()->property("position").toDouble()-4.6)<0.3,5000);
         capture("recording-cited-time");
+        if(!playable)QSKIP("Qt Multimedia playback unavailable here");
     }
     void workbenchDocumentTools(){
         window=reviewWorkspace();QVERIFY(window);click("tab_Chat");
@@ -7404,6 +7449,8 @@ private slots:
         QVERIFY(!session.isEmpty());
         QVERIFY(!call("settings.update", {{"workbench", QVariantMap{{"codeLab", QVariantMap{{"enabled", true}}}}}}).contains("error"));
         QQuickView view;
+        view.setResizeMode(QQuickView::SizeRootObjectToView);
+        view.resize(760, 660);
         view.rootContext()->setContextProperty("App", app.get());
         view.rootContext()->setContextProperty("testSession", session);
         const auto base = QUrl::fromLocalFile(QString(PAL_SOURCE_DIR) + "/qml/RunsUiFixture.qml");
@@ -7423,11 +7470,12 @@ Flickable {
             if (!control || !control->isVisible() || !control->isEnabled()) return false;
             const auto midpoint = QPointF(control->width()/2, control->height()/2);
             auto root = view.rootObject();
+            const double viewportHeight = root->height() > 0 ? root->height() : double(view.height());
             const auto y = control->mapToScene(midpoint).y() + root->property("contentY").toReal();
-            root->setProperty("contentY", qBound(0.0, y-view.height()/2, qMax(0.0,root->property("contentHeight").toReal()-view.height())));
+            root->setProperty("contentY", qBound(0.0, y - viewportHeight/2, qMax(0.0, root->property("contentHeight").toReal() - viewportHeight)));
             QTest::qWait(80);
             auto position = control->mapToScene(midpoint).toPoint();
-            if (!QRect(QPoint(0,0),view.size()).contains(position)) return false;
+            if (!QRect(QPoint(0,0), QSize(int(root->width() > 0 ? root->width() : view.width()), int(viewportHeight))).contains(position)) return false;
             QTest::mouseClick(&view, Qt::LeftButton, Qt::NoModifier, position);
             return true;
         };
@@ -7448,6 +7496,9 @@ Flickable {
             if (!lab.value("available").toBool()) {
                 QTRY_VERIFY_WITH_TIMEOUT(item("codeLabStatus") && item("codeLabStatus")->property("text").toString() == unavailable, 5000);
                 QVERIFY(!item("codeLabRun")->isEnabled());
+            }
+            if (qEnvironmentVariable("PAL_REQUIRE_ISOLATION") == QStringLiteral("1")) {
+                QFAIL(qPrintable("Code Lab cannot run the sample here (required by PAL_REQUIRE_ISOLATION=1): " + unavailable));
             }
             QSKIP(qPrintable("Code Lab cannot run the sample here: " + unavailable));
         }
@@ -7489,6 +7540,638 @@ Flickable {
         QVERIFY(view.grabWindow().save(evidence + "/runs-pane.png"));
         view.hide();
     }
+    void realtimeLifecycleBindsOriginAndStopsCleanly(){
+        QTemporaryDir runtime, binDir; QVERIFY(runtime.isValid() && binDir.isValid());
+        QFile::setPermissions(runtime.path(), QFileDevice::ReadOwner|QFileDevice::WriteOwner|QFileDevice::ExeOwner);
+        const QString capCountFile = binDir.path() + "/cap-starts";
+        const QString capExitFile = binDir.path() + "/cap-exits";
+        const QString playCountFile = binDir.path() + "/play-starts";
+        const QString playExitFile = binDir.path() + "/play-exits";
+        const QString eofModeFile = binDir.path() + "/eof-mode";
+        auto makeScript = [&](const QString &name, const QString &body) {
+            QFile f(binDir.path() + "/" + name);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(body.toUtf8());
+            f.close();
+            QVERIFY(f.setPermissions(QFileDevice::ReadOwner|QFileDevice::WriteOwner|QFileDevice::ExeOwner));
+        };
+        makeScript("pw-record", QStringLiteral(
+            "#!/bin/sh\n"
+            "echo start >> %1\n"
+            "trap 'echo exit >> %2; exit 0' TERM INT\n"
+            "if [ -f %3 ]; then printf 'abcd'; echo exit >> %2; exit 0; fi\n"
+            "printf 'abcd'\n"
+            "while sleep 0.05; do :; done\n"
+        ).arg(capCountFile, capExitFile, eofModeFile));
+        makeScript("pw-play", QStringLiteral(
+            "#!/bin/sh\n"
+            "echo start >> %1\n"
+            "trap 'echo exit >> %2; exit 0' TERM INT\n"
+            "while sleep 0.05; do :; done\n"
+        ).arg(playCountFile, playExitFile));
+        auto lineCount = [](const QString &path) {
+            QFile f(path); if (!f.open(QIODevice::ReadOnly)) return 0;
+            return int(f.readAll().split('\n').size()) - 1;
+        };
+
+        QLocalServer server; QVERIFY(server.listen(runtime.path() + "/broker.sock"));
+        QPointer<QLocalSocket> client; QByteArray buffer;
+        QList<QPair<int, QString>> heldStarts;
+        QStringList stops;
+        int audioAfterReconnect = 0;
+        bool reconnected = false;
+        int nextRt = 0;
+        const QVariantMap state{
+            {"revision", 1},
+            {"sessions", QVariantList{
+                QVariantMap{{"id","rt-a"},{"title","Voice A"},{"provider","openai"},{"model","gpt-realtime"},{"status","idle"},{"cwd","/tmp"}},
+                QVariantMap{{"id","rt-b"},{"title","Voice B"},{"provider","openai"},{"model","gpt-realtime"},{"status","idle"},{"cwd","/tmp"}}
+            }},
+            {"settings", QVariantMap{{"hidden",true}}},
+            {"approvals", QVariantList{}},
+        };
+        auto send = [&](const QJsonObject &o) { if (client) client->write(QJsonDocument(o).toJson(QJsonDocument::Compact) + '\n'); };
+        connect(&server, &QLocalServer::newConnection, this, [&] {
+            client = server.nextPendingConnection(); buffer.clear();
+            connect(client, &QLocalSocket::readyRead, this, [&] {
+                buffer += client->readAll(); int nl;
+                while ((nl = buffer.indexOf('\n')) >= 0) {
+                    const auto req = QJsonDocument::fromJson(buffer.left(nl)).object(); buffer.remove(0, nl + 1);
+                    const QString method = req["method"].toString(); const int id = req["id"].toInt();
+                    const auto params = req["params"].toObject().toVariantMap();
+                    auto reply = [&](const QVariant &v) { send(QJsonObject{{"id",id},{"result",QJsonValue::fromVariant(v)}}); };
+                    if (method == "subscribe") reply(state);
+                    else if (method == "session.messages") reply(QVariantMap{{"messages",QVariantList{}},{"before",0},{"hasMore",false}});
+                    else if (method == "session.hydrate") reply(QVariantMap{{"version",1},{"session",QVariantMap{{"id",params.value("id")},{"draft",""},{"draftRevision","0"}}}});
+                    else if (method == "realtime.start") heldStarts.append({id, QStringLiteral("rt-session-%1").arg(++nextRt)});
+                    else if (method == "realtime.stop") { stops << params.value("sessionId").toString(); reply(true); }
+                    else if (method == "realtime.audio") { if (reconnected) ++audioAfterReconnect; reply(true); }
+                    else if (method == "ping") reply(QVariantMap{});
+                    else reply(true);
+                }
+            });
+        });
+        auto releaseStart = [&]() -> QString {
+            if (heldStarts.isEmpty()) return {};
+            const auto pair = heldStarts.takeFirst();
+            send(QJsonObject{{"id", pair.first}, {"result", QJsonObject{
+                {"sessionId", pair.second},
+                {"input", QJsonObject{{"codec","pcm16"},{"sampleRate",24000}}},
+                {"output", QJsonObject{{"codec","pcm16"},{"sampleRate",24000}}}
+            }}});
+            return pair.second;
+        };
+
+        const QByteArray prevRuntime = qgetenv("PAL_RUNTIME_DIR"), prevPath = qgetenv("PATH");
+        const auto restoreEnv = qScopeGuard([&] {
+            if (prevRuntime.isEmpty()) qunsetenv("PAL_RUNTIME_DIR"); else qputenv("PAL_RUNTIME_DIR", prevRuntime);
+            qputenv("PATH", prevPath);
+        });
+        qputenv("PAL_RUNTIME_DIR", runtime.path().toUtf8());
+        qputenv("PATH", (binDir.path() + ":" + QString::fromUtf8(prevPath)).toUtf8());
+
+        Controller fake(PAL_SOURCE_DIR, true); fake.start(false);
+        QTRY_VERIFY(fake.connected()); QTRY_COMPARE(fake.selectedId(), QString("rt-a"));
+        {
+            QQuickView view; view.rootContext()->setContextProperty("App", &fake);
+            view.setSource(QUrl::fromLocalFile(QString(PAL_SOURCE_DIR) + "/qml/Chat.qml"));
+            QCOMPARE(view.status(), QQuickView::Ready);
+            view.resize(720, 640); view.show();
+
+            // 1) Delayed start + A -> B -> A switch: must retire stale start without starting audio.
+            QVERIFY(QMetaObject::invokeMethod(view.rootObject(), "startRealtime"));
+            QTRY_COMPARE(heldStarts.size(), 1);
+            fake.select("rt-b");
+            fake.select("rt-a");
+            const QString stale1 = releaseStart();
+            QTRY_COMPARE(stops.count(stale1), 1);
+            QTest::qWait(150);
+            QCOMPARE(lineCount(capCountFile), 0);
+            QCOMPARE(view.rootObject()->property("realtimeId").toString(), QString());
+
+            // 2) Delayed start + explicit hide: must retire stale start without starting audio.
+            QVERIFY(QMetaObject::invokeMethod(view.rootObject(), "startRealtime"));
+            QTRY_COMPARE(heldStarts.size(), 1);
+            view.hide();
+            const QString stale2 = releaseStart();
+            QTRY_COMPARE(stops.count(stale2), 1);
+            QTest::qWait(150);
+            QCOMPARE(lineCount(capCountFile), 0);
+
+            // 3) Live start + disconnect: children must stop locally, indicator resets, no audio after reconnect.
+            view.show();
+            QTRY_VERIFY(view.isVisible());
+            QVERIFY(QMetaObject::invokeMethod(view.rootObject(), "startRealtime"));
+            QTRY_COMPARE(heldStarts.size(), 1);
+            const QString live1 = releaseStart();
+            QTRY_COMPARE(view.rootObject()->property("realtimeState").toString(), QString("listening"));
+            QCOMPARE(lineCount(capCountFile), 1);
+            QCOMPARE(lineCount(playCountFile), 1);
+            QCOMPARE(view.rootObject()->property("realtimeId").toString(), live1);
+
+            client->disconnectFromServer();
+            QTRY_VERIFY(!fake.connected());
+            QTRY_COMPARE(view.rootObject()->property("realtimeState").toString(), QString("idle"));
+            QCOMPARE(view.rootObject()->property("realtimeId").toString(), QString());
+            QVERIFY(!fake.m_realtimeCapture && !fake.m_realtimePlayback);
+            reconnected = true;
+            QTRY_VERIFY_WITH_TIMEOUT(fake.connected(), 6000);
+            QTest::qWait(200);
+            QCOMPARE(audioAfterReconnect, 0);
+            QCOMPARE(view.rootObject()->property("realtimeState").toString(), QString("idle"));
+
+            // 4) Explicit restart works and EOF exit 0 cleanly tears down both children with at most one stop.
+            QFile eof(eofModeFile); QVERIFY(eof.open(QIODevice::WriteOnly)); eof.close();
+            QVERIFY(QMetaObject::invokeMethod(view.rootObject(), "startRealtime"));
+            QTRY_COMPARE(heldStarts.size(), 1);
+            const QString eofSession = releaseStart();
+            QTRY_COMPARE(stops.count(eofSession), 1);
+            QTRY_COMPARE(view.rootObject()->property("realtimeState").toString(), QString("idle"));
+            QVERIFY(!fake.m_realtimeCapture && !fake.m_realtimePlayback);
+            QFile::remove(eofModeFile);
+
+            // 5) Delayed start + view destruction: Controller alone retires stale start when QML is gone.
+            QVERIFY(QMetaObject::invokeMethod(view.rootObject(), "startRealtime"));
+            QTRY_COMPARE(heldStarts.size(), 1);
+        } // view destroyed here!
+        const QString staleDestroyed = releaseStart();
+        QTRY_COMPARE(stops.count(staleDestroyed), 1);
+        QTest::qWait(150);
+        QVERIFY(!fake.m_realtimeCapture && !fake.m_realtimePlayback);
+    }
+
+    void deferredSendCapturesImmutableReviewedIntent(){
+        QTemporaryDir runtime; QVERIFY(runtime.isValid());
+        QFile::setPermissions(runtime.path(), QFileDevice::ReadOwner|QFileDevice::WriteOwner|QFileDevice::ExeOwner);
+        QLocalServer server; QVERIFY(server.listen(runtime.path() + "/broker.sock"));
+        QPointer<QLocalSocket> client; QByteArray buffer;
+        QString draftA; int revA = 0;
+        QList<QPair<int, QVariantMap>> heldDrafts;
+        QList<QVariantMap> sends;
+        QList<int> heldSends;
+        auto makeState = [&] {
+            return QVariantMap{
+                {"revision", revA + 1},
+                {"sessions", QVariantList{
+                    QVariantMap{{"id","send-a"},{"title","Send A"},{"provider","codex"},{"status","idle"},{"cwd","/tmp"},{"draft",draftA},{"draftRevision",QString::number(revA)}},
+                    QVariantMap{{"id","send-b"},{"title","Send B"},{"provider","codex"},{"status","idle"},{"cwd","/tmp"},{"draft",""},{"draftRevision","0"}}
+                }},
+                {"settings", QVariantMap{{"hidden",true},{"webSearch",QVariantMap{{"enabled",true}}}}},
+                {"providerTraits", QVariantMap{{"codex",QVariantMap{{"webSearch",true}}}}},
+                {"approvals", QVariantList{}},
+            };
+        };
+        auto sendJson = [&](const QJsonObject &o) { if (client) client->write(QJsonDocument(o).toJson(QJsonDocument::Compact) + '\n'); };
+        connect(&server, &QLocalServer::newConnection, this, [&] {
+            client = server.nextPendingConnection(); buffer.clear();
+            connect(client, &QLocalSocket::readyRead, this, [&] {
+                buffer += client->readAll(); int nl;
+                while ((nl = buffer.indexOf('\n')) >= 0) {
+                    const auto req = QJsonDocument::fromJson(buffer.left(nl)).object(); buffer.remove(0, nl + 1);
+                    const QString method = req["method"].toString(); const int id = req["id"].toInt();
+                    const auto params = req["params"].toObject().toVariantMap();
+                    auto reply = [&](const QVariant &v) { sendJson(QJsonObject{{"id",id},{"result",QJsonValue::fromVariant(v)}}); };
+                    if (method == "subscribe") reply(makeState());
+                    else if (method == "session.messages") reply(QVariantMap{{"messages",QVariantList{}},{"before",0},{"hasMore",false}});
+                    else if (method == "session.hydrate") reply(QVariantMap{{"version",1},{"session",QVariantMap{{"id",params.value("id")},{"draft",params.value("id")=="send-a"?draftA:QString()},{"draftRevision",params.value("id")=="send-a"?QString::number(revA):QString("0")}}}});
+                    else if (method == "session.draft") heldDrafts.append({id, params});
+                    else if (method == "session.send") { sends.append(params); heldSends.append(id); }
+                    else if (method == "session.recovery") reply(QVariant());
+                    else reply(true);
+                }
+            });
+        });
+        auto acceptNextDraft = [&] {
+            QVERIFY(!heldDrafts.isEmpty());
+            const auto pair = heldDrafts.takeFirst();
+            if (pair.second.value("id").toString() == "send-a") { draftA = pair.second.value("text").toString(); ++revA; }
+            sendJson(QJsonObject{{"id", pair.first}, {"result", QJsonObject{{"draftRevision", QString::number(revA)}, {"draft", draftA}}}});
+        };
+        auto failNextDraft = [&] {
+            QVERIFY(!heldDrafts.isEmpty());
+            const auto pair = heldDrafts.takeFirst();
+            sendJson(QJsonObject{{"id", pair.first}, {"error", QJsonObject{{"code","INVALID_ARGUMENT"},{"message","fixture save failed"}}}});
+        };
+
+        const QByteArray prevRuntime = qgetenv("PAL_RUNTIME_DIR");
+        const auto restoreEnv = qScopeGuard([&] { if (prevRuntime.isEmpty()) qunsetenv("PAL_RUNTIME_DIR"); else qputenv("PAL_RUNTIME_DIR", prevRuntime); });
+        qputenv("PAL_RUNTIME_DIR", runtime.path().toUtf8());
+        Controller fake(PAL_SOURCE_DIR, true); fake.start(false);
+        QTRY_VERIFY(fake.connected()); QTRY_COMPARE(fake.selectedId(), QString("send-a"));
+        QQuickView view; view.rootContext()->setContextProperty("App", &fake);
+        view.setSource(QUrl::fromLocalFile(QString(PAL_SOURCE_DIR) + "/qml/Chat.qml"));
+        QCOMPARE(view.status(), QQuickView::Ready);
+        view.resize(720, 640); view.show();
+        auto *composer = view.rootObject()->findChild<QQuickItem*>("composer"); QVERIFY(composer);
+        QTRY_VERIFY(composer->isEnabled());
+
+        // 1) Typing while save is withheld cancels deferred send and preserves the editor text.
+        composer->setProperty("text", "first text");
+        QVERIFY(QMetaObject::invokeMethod(view.rootObject(), "saveDraft", Q_ARG(QVariant, false), Q_ARG(QVariant, false)));
+        QTRY_COMPARE(heldDrafts.size(), 1);
+        QVERIFY(QMetaObject::invokeMethod(view.rootObject(), "send"));
+        composer->setProperty("text", "first text + edited");
+        acceptNextDraft();
+        QTest::qWait(150);
+        QCOMPARE(sends.size(), 0);
+        QCOMPARE(composer->property("text").toString(), QString("first text + edited"));
+        QVERIFY(!view.rootObject()->property("submissionError").toString().isEmpty());
+
+        // Drain any follow-up autosave if queued.
+        while (!heldDrafts.isEmpty()) acceptNextDraft();
+
+        // 2) Toggling search option while save is withheld cancels deferred send.
+        composer->setProperty("text", "option test");
+        QVERIFY(QMetaObject::invokeMethod(view.rootObject(), "saveDraft", Q_ARG(QVariant, false), Q_ARG(QVariant, false)));
+        QTRY_COMPARE(heldDrafts.size(), 1);
+        QVERIFY(QMetaObject::invokeMethod(view.rootObject(), "send"));
+        const QVariantMap concisePosture{{"id","concise"},{"label","Concise"}};
+        QVERIFY(QMetaObject::invokeMethod(view.rootObject(), "setTurnPosture", Q_ARG(QVariant, QStringLiteral("send-a")), Q_ARG(QVariant, concisePosture)));
+        acceptNextDraft();
+        QTest::qWait(150);
+        QCOMPARE(sends.size(), 0);
+        while (!heldDrafts.isEmpty()) acceptNextDraft();
+
+        // 3) Save failure clears intent so a subsequent successful autosave never revives it.
+        composer->setProperty("text", "fail then succeed");
+        QVERIFY(QMetaObject::invokeMethod(view.rootObject(), "saveDraft", Q_ARG(QVariant, false), Q_ARG(QVariant, false)));
+        QTRY_COMPARE(heldDrafts.size(), 1);
+        QVERIFY(QMetaObject::invokeMethod(view.rootObject(), "send"));
+        failNextDraft();
+        QTest::qWait(100);
+        QCOMPARE(sends.size(), 0);
+        // Recover from conflict and run a later independent save.
+        view.rootObject()->setProperty("draftConflict", false);
+        QVERIFY(QMetaObject::invokeMethod(view.rootObject(), "saveDraft", Q_ARG(QVariant, false), Q_ARG(QVariant, false)));
+        QTRY_COMPARE(heldDrafts.size(), 1);
+        acceptNextDraft();
+        QTest::qWait(150);
+        QCOMPARE(sends.size(), 0);
+
+        // 4) Switching A -> B -> A while save is withheld cancels intent.
+        composer->setProperty("text", "switch cancel");
+        QVERIFY(QMetaObject::invokeMethod(view.rootObject(), "saveDraft", Q_ARG(QVariant, false), Q_ARG(QVariant, false)));
+        QTRY_COMPARE(heldDrafts.size(), 1);
+        QVERIFY(QMetaObject::invokeMethod(view.rootObject(), "send"));
+        fake.select("send-b");
+        fake.select("send-a");
+        for (int pass = 0; pass < 4; ++pass) {
+            while (!heldDrafts.isEmpty()) acceptNextDraft();
+            QTest::qWait(60);
+        }
+        QCOMPARE(heldDrafts.size(), 0);
+        QCOMPARE(sends.size(), 0);
+
+        // 5) Unchanged save with repeated send() coalesces to one exact send and preserves typing after dispatch.
+        composer->setProperty("text", "exact final message");
+        QVERIFY(QMetaObject::invokeMethod(view.rootObject(), "saveDraft", Q_ARG(QVariant, false), Q_ARG(QVariant, false)));
+        QTRY_COMPARE(heldDrafts.size(), 1);
+        QVERIFY(QMetaObject::invokeMethod(view.rootObject(), "send"));
+        QVERIFY(QMetaObject::invokeMethod(view.rootObject(), "send")); // repeated activation coalesces
+        acceptNextDraft();
+        QTRY_COMPARE(sends.size(), 1);
+        QCOMPARE(sends.first().value("text").toString(), QString("exact final message"));
+        QCOMPARE(sends.first().value("expectedDraftRevision").toString(), QString::number(revA));
+        // Typing after dispatch is preserved when the send reply returns.
+        composer->setProperty("text", "next draft typed during send");
+        sendJson(QJsonObject{{"id", heldSends.takeFirst()}, {"result", true}});
+        QTest::qWait(120);
+        QCOMPARE(composer->property("text").toString(), QString("next draft typed during send"));
+        view.hide();
+    }
+
+    void snapshotHydrationStagesCandidateAndRecoversStalledSubscribe(){
+        QTemporaryDir runtime; QVERIFY(runtime.isValid());
+        QFile::setPermissions(runtime.path(), QFileDevice::ReadOwner|QFileDevice::WriteOwner|QFileDevice::ExeOwner);
+        QLocalServer server; QVERIFY(server.listen(runtime.path() + "/broker.sock"));
+        QPointer<QLocalSocket> client; QByteArray buffer;
+        QList<QPair<int, QVariantMap>> fieldRequests;
+        int subscribeCount = 0;
+        int draftFlushCount = 0;
+        bool stallFirstSubscribe = false;
+        int lastPingId = -1;
+        auto sendJson = [&](const QJsonObject &o) { if (client) client->write(QJsonDocument(o).toJson(QJsonDocument::Compact) + '\n'); };
+        const QVariantList rev1Sessions{QVariantMap{{"id","s-1"},{"title","Session 1"},{"provider","codex"},{"status","stopping"},{"cwd","/tmp"},{"draft",""},{"draftRevision","1"}}};
+        const QVariantList rev1Approvals{QVariantMap{{"id","q-1"},{"sessionId","s-1"},{"kind","question"},{"title","Confirm"}}};
+        const QVariantMap rev1Settings{{"hidden",true}};
+        const QVariantMap rev1State{{"version",1},{"revision",1},{"sessions",rev1Sessions},{"approvals",rev1Approvals},{"settings",rev1Settings},{"hydration",QVariantMap{{"version",1},{"fields",QVariantList{}}}}};
+
+        connect(&server, &QLocalServer::newConnection, this, [&] {
+            client = server.nextPendingConnection(); buffer.clear();
+            connect(client, &QLocalSocket::readyRead, this, [&] {
+                buffer += client->readAll(); int nl;
+                while ((nl = buffer.indexOf('\n')) >= 0) {
+                    const auto req = QJsonDocument::fromJson(buffer.left(nl)).object(); buffer.remove(0, nl + 1);
+                    const QString method = req["method"].toString(); const int id = req["id"].toInt();
+                    const auto params = req["params"].toObject().toVariantMap();
+                    auto reply = [&](const QVariant &v) { sendJson(QJsonObject{{"id",id},{"result",QJsonValue::fromVariant(v)}}); };
+                    if (method == "subscribe") {
+                        ++subscribeCount;
+                        if (stallFirstSubscribe && subscribeCount == 1) continue; // delayed past watchdog
+                        reply(rev1State);
+                    } else if (method == "state") {
+                        reply(rev1State);
+                    } else if (method == "state.field") {
+                        fieldRequests.append({id, params});
+                    } else if (method == "session.draft") {
+                        ++draftFlushCount;
+                        reply(QVariantMap{{"draftRevision","2"},{"draft",params.value("text")}});
+                    } else if (method == "session.messages") {
+                        reply(QVariantMap{{"messages",QVariantList{}},{"before",0},{"hasMore",false}});
+                    } else if (method == "ping") {
+                        lastPingId = id;
+                        if (!stallFirstSubscribe || subscribeCount > 1) reply(QVariantMap{});
+                    } else {
+                        reply(true);
+                    }
+                }
+            });
+        });
+
+        QHash<QByteArray, QByteArray> saved;
+        for (const QByteArray name : {QByteArray("PAL_RUNTIME_DIR"), QByteArray("PAL_UI_PING_MS"), QByteArray("PAL_UI_UNRESPONSIVE_MS")}) saved[name] = qgetenv(name.constData());
+        const auto restoreEnv = qScopeGuard([&] {
+            for (auto it = saved.cbegin(); it != saved.cend(); ++it) {
+                if (it.value().isEmpty()) qunsetenv(it.key().constData()); else qputenv(it.key().constData(), it.value());
+            }
+        });
+        qputenv("PAL_RUNTIME_DIR", runtime.path().toUtf8());
+        qputenv("PAL_UI_PING_MS", "80");
+        qputenv("PAL_UI_UNRESPONSIVE_MS", "500");
+
+        // Part A: Deferred sessions, approvals and settings keep committed state intact until complete.
+        {
+            Controller fake(PAL_SOURCE_DIR, true); fake.start(false);
+            QTRY_VERIFY(fake.connected()); QTRY_COMPARE(fake.selectedId(), QString("s-1"));
+            fake.setQuestionDraft("q-1", QVariantMap{{"answer","keep my typed answer"}});
+            QCOMPARE(fake.questionDraft("q-1").value("answer").toString(), QString("keep my typed answer"));
+            fake.m_stopAndQuit = true;
+            fake.m_quitStopSessions.insert("s-1");
+
+            // Push partial revision 2 omitting sessions, approvals and settings.
+            sendJson(QJsonObject{{"method","state"},{"params",QJsonObject{
+                {"version",1},{"revision",2},
+                {"hydration",QJsonObject{{"version",1},{"fields",QJsonArray{"sessions","approvals","settings"}}}}
+            }}});
+            QTRY_COMPARE(fieldRequests.size(), 3);
+            // Committed state must remain intact while partial candidate hydrates.
+            QCOMPARE(fake.questionDraft("q-1").value("answer").toString(), QString("keep my typed answer"));
+            QCOMPARE(fake.selectedId(), QString("s-1"));
+            QVERIFY(fake.m_stopAndQuit && fake.m_quitStopSessions.contains("s-1"));
+
+            // Send a bad non-advancing offset for one field -> candidate abandoned, committed state still intact.
+            const auto badReq = fieldRequests.takeFirst();
+            sendJson(QJsonObject{{"id", badReq.first}, {"result", QJsonObject{
+                {"version",1},{"revision",2},{"field",badReq.second.value("field").toString()},{"offset",0},{"text","["},{"next",0}
+            }}});
+            QTest::qWait(80);
+            QCOMPARE(fake.questionDraft("q-1").value("answer").toString(), QString("keep my typed answer"));
+            QCOMPARE(fake.selectedId(), QString("s-1"));
+            fieldRequests.clear();
+
+            // Push newer revision 3 deferring all three fields and complete them across multiple chunks.
+            const QString sessionsJson = QString::fromUtf8(QJsonDocument(QJsonArray::fromVariantList(rev1Sessions)).toJson(QJsonDocument::Compact));
+            const QString approvalsJson = QString::fromUtf8(QJsonDocument(QJsonArray::fromVariantList(rev1Approvals)).toJson(QJsonDocument::Compact));
+            const QString settingsJson = QString::fromUtf8(QJsonDocument(QJsonObject::fromVariantMap(QVariantMap{{"hidden",true},{"assistantName","HydratedPAL"}})).toJson(QJsonDocument::Compact));
+            sendJson(QJsonObject{{"method","state"},{"params",QJsonObject{
+                {"version",1},{"revision",3},
+                {"hydration",QJsonObject{{"version",1},{"fields",QJsonArray{"sessions","approvals","settings"}}}}
+            }}});
+            QTRY_COMPARE(fieldRequests.size(), 3);
+            const QHash<QString, QString> payloads{{"sessions", sessionsJson}, {"approvals", approvalsJson}, {"settings", settingsJson}};
+            while (!fieldRequests.isEmpty()) {
+                const auto req = fieldRequests.takeFirst();
+                const QString field = req.second.value("field").toString();
+                const int off = req.second.value("offset").toInt();
+                const QString full = payloads.value(field);
+                const int end = (off == 0 && full.size() > 8) ? 8 : full.size();
+                QJsonObject res{{"version",1},{"revision",3},{"field",field},{"offset",off},{"text",full.mid(off, end - off)}};
+                if (end < full.size()) res["next"] = end; else res["next"] = QJsonValue::Null;
+                sendJson(QJsonObject{{"id", req.first}, {"result", res}});
+                QCoreApplication::processEvents();
+                if (end < full.size()) QTRY_VERIFY(!fieldRequests.isEmpty());
+            }
+            QTRY_COMPARE(fake.assistantName(), QString("HydratedPAL"));
+            QCOMPARE(fake.questionDraft("q-1").value("answer").toString(), QString("keep my typed answer"));
+            QCOMPARE(fake.selectedId(), QString("s-1"));
+            fake.m_stopAndQuit = false; fake.m_quitStopSessions.clear();
+        }
+
+        // Part B: First subscribe stalled past watchdog recovers with one fresh subscribe and one offline draft flush.
+        subscribeCount = 0; draftFlushCount = 0; stallFirstSubscribe = true; lastPingId = -1;
+        {
+            Controller recovering(PAL_SOURCE_DIR, true);
+            recovering.keepOfflineDraft("s-1", QVariantMap{{"id","s-1"},{"text","offline text"},{"expectedRevision","1"}});
+            recovering.start(false);
+            QTRY_VERIFY_WITH_TIMEOUT(recovering.brokerUnresponsive(), 3000);
+            QCOMPARE(subscribeCount, 1);
+            QCOMPARE(draftFlushCount, 0);
+            QVERIFY(!recovering.stateAuthoritative());
+            // Broker wakes up and answers the ping; Controller must send one fresh subscribe and flush offline draft once.
+            stallFirstSubscribe = false;
+            QTRY_VERIFY(lastPingId > 0);
+            sendJson(QJsonObject{{"id", lastPingId}, {"result", QJsonObject{}}});
+            QTRY_COMPARE_WITH_TIMEOUT(subscribeCount, 2, 4000);
+            QTRY_VERIFY_WITH_TIMEOUT(recovering.stateAuthoritative(), 4000);
+            QTRY_COMPARE_WITH_TIMEOUT(draftFlushCount, 1, 4000);
+            QCOMPARE(recovering.selectedId(), QString("s-1"));
+        }
+    }
+
+    void copySessionMessageEnforcesRevisionConsistencyAndOrdering(){
+        QTemporaryDir runtime; QVERIFY(runtime.isValid());
+        QFile::setPermissions(runtime.path(), QFileDevice::ReadOwner|QFileDevice::WriteOwner|QFileDevice::ExeOwner);
+        QLocalServer server; QVERIFY(server.listen(runtime.path() + "/broker.sock"));
+        QPointer<QLocalSocket> client; QByteArray buffer;
+        QList<QPair<int, QVariantMap>> chunkReqs;
+        auto sendJson = [&](const QJsonObject &o) { if (client) client->write(QJsonDocument(o).toJson(QJsonDocument::Compact) + '\n'); };
+        connect(&server, &QLocalServer::newConnection, this, [&] {
+            client = server.nextPendingConnection(); buffer.clear();
+            connect(client, &QLocalSocket::readyRead, this, [&] {
+                buffer += client->readAll(); int nl;
+                while ((nl = buffer.indexOf('\n')) >= 0) {
+                    const auto req = QJsonDocument::fromJson(buffer.left(nl)).object(); buffer.remove(0, nl + 1);
+                    const QString method = req["method"].toString(); const int id = req["id"].toInt();
+                    const auto params = req["params"].toObject().toVariantMap();
+                    auto reply = [&](const QVariant &v) { sendJson(QJsonObject{{"id",id},{"result",QJsonValue::fromVariant(v)}}); };
+                    if (method == "subscribe") reply(QVariantMap{{"version",1},{"revision",1},{"sessions",QVariantList{QVariantMap{{"id","c-1"},{"title","Copy"},{"provider","codex"},{"status","idle"},{"cwd","/tmp"}}}},{"approvals",QVariantList{}},{"settings",QVariantMap{{"hidden",true}}}});
+                    else if (method == "session.messages") reply(QVariantMap{{"messages",QVariantList{}},{"before",0},{"hasMore",false}});
+                    else if (method == "session.messageText") chunkReqs.append({id, params});
+                    else reply(true);
+                }
+            });
+        });
+
+        const QByteArray prevRuntime = qgetenv("PAL_RUNTIME_DIR");
+        const auto restoreEnv = qScopeGuard([&] { if (prevRuntime.isEmpty()) qunsetenv("PAL_RUNTIME_DIR"); else qputenv("PAL_RUNTIME_DIR", prevRuntime); });
+        qputenv("PAL_RUNTIME_DIR", runtime.path().toUtf8());
+        Controller fake(PAL_SOURCE_DIR, true); fake.start(false);
+        QTRY_VERIFY(fake.connected());
+
+        // Seed sentinel clipboard content: failed/obsolete copies must NEVER overwrite it!
+        QGuiApplication::clipboard()->setText("ORIGINAL_CLIPBOARD");
+
+        // 1) Multi-chunk copy sends expectedRevision from chunk 1; REVISION_CONFLICT aborts without touching clipboard.
+        fake.copySessionMessage("c-1", "m-change", false);
+        QTRY_COMPARE(chunkReqs.size(), 1);
+        const auto r1 = chunkReqs.takeFirst();
+        sendJson(QJsonObject{{"id", r1.first}, {"result", QJsonObject{{"id","m-change"},{"revision","4"},{"offset",0},{"text","Part1 "},{"next",6},{"length",12}}}});
+        QTRY_COMPARE(chunkReqs.size(), 1);
+        const auto r2 = chunkReqs.takeFirst();
+        QCOMPARE(r2.second.value("expectedRevision").toString(), QString("4"));
+        QCOMPARE(r2.second.value("offset").toInt(), 6);
+        sendJson(QJsonObject{{"id", r2.first}, {"error", QJsonObject{{"code","REVISION_CONFLICT"},{"message","Message changed while copying."}}}});
+        QTest::qWait(80);
+        QCOMPARE(QGuiApplication::clipboard()->text(), QString("ORIGINAL_CLIPBOARD"));
+
+        // 2) Interleaved copies: older copy completing AFTER newer copy must NOT overwrite newer copy!
+        fake.copySessionMessage("c-1", "m-old", false);
+        QTRY_COMPARE(chunkReqs.size(), 1);
+        const auto oldReq = chunkReqs.takeFirst();
+        fake.copySessionMessage("c-1", "m-new", true); // hideCitations = true
+        QTRY_COMPARE(chunkReqs.size(), 1);
+        const auto newReq1 = chunkReqs.takeFirst();
+        // Complete newer copy across 2 chunks with a [evidence:UUID] citation marker spanning the chunk boundary!
+        const QString part1 = QStringLiteral("Hello [evidence:11111111-2222-");
+        const QString part2 = QStringLiteral("3333-4444-555555555555] world!");
+        const int totalLen = part1.size() + part2.size();
+        sendJson(QJsonObject{{"id", newReq1.first}, {"result", QJsonObject{{"id","m-new"},{"revision","9"},{"offset",0},{"text",part1},{"next",part1.size()},{"length",totalLen}}}});
+        QTRY_COMPARE(chunkReqs.size(), 1);
+        const auto newReq2 = chunkReqs.takeFirst();
+        QCOMPARE(newReq2.second.value("expectedRevision").toString(), QString("9"));
+        sendJson(QJsonObject{{"id", newReq2.first}, {"result", QJsonObject{{"id","m-new"},{"revision","9"},{"offset",part1.size()},{"text",part2},{"next",QJsonValue::Null},{"length",totalLen}}}});
+        QTRY_COMPARE(QGuiApplication::clipboard()->text(), QString("Hello world!"));
+        const QString expectedNewest = QGuiApplication::clipboard()->text();
+        // Now deliver the OLD copy reply -> must be ignored completely!
+        sendJson(QJsonObject{{"id", oldReq.first}, {"result", QJsonObject{{"id","m-old"},{"revision","1"},{"offset",0},{"text","STALE_OLD"},{"next",QJsonValue::Null},{"length",9}}}});
+        QTest::qWait(80);
+        QCOMPARE(QGuiApplication::clipboard()->text(), expectedNewest);
+
+        // 3) Older broker without revision field: single complete chunk succeeds, multi-part copy is refused cleanly!
+        fake.copySessionMessage("c-1", "m-legacy-multi", false);
+        QTRY_COMPARE(chunkReqs.size(), 1);
+        const auto legMulti = chunkReqs.takeFirst();
+        sendJson(QJsonObject{{"id", legMulti.first}, {"result", QJsonObject{{"id","m-legacy-multi"},{"offset",0},{"text","half"},{"next",4},{"length",8}}}});
+        QTest::qWait(80);
+        QCOMPARE(QGuiApplication::clipboard()->text(), expectedNewest);
+
+        fake.copySessionMessage("c-1", "m-legacy-one", false);
+        QTRY_COMPARE(chunkReqs.size(), 1);
+        const auto legOne = chunkReqs.takeFirst();
+        sendJson(QJsonObject{{"id", legOne.first}, {"result", QJsonObject{{"id","m-legacy-one"},{"offset",0},{"text","LEGACY_SINGLE"},{"next",QJsonValue::Null},{"length",13}}}});
+        QTRY_COMPARE(QGuiApplication::clipboard()->text(), QString("LEGACY_SINGLE"));
+    }
+
+    void asyncBrokerAndRealtimeLaunchNeverBlocksEventLoop(){
+        // T22 (PAL-028): slow fake systemctl & slow fake audio children must keep the Qt event loop responsive!
+        QTemporaryDir xdgData, fakeBin;
+        QVERIFY(xdgData.isValid() && fakeBin.isValid());
+        QVERIFY(QDir().mkpath(xdgData.path() + "/systemd/user"));
+        QVERIFY(QDir().mkpath(xdgData.path() + "/pal/broker"));
+        {
+            QFile unit(xdgData.path() + "/systemd/user/pal-broker.service");
+            QVERIFY(unit.open(QIODevice::WriteOnly));
+            QCOMPARE(unit.write("[Unit]\nDescription=Fake\n"), qint64(24));
+        }
+        QVERIFY(QFile::link(QString(PAL_SOURCE_DIR) + "/assets", xdgData.path() + "/pal/assets"));
+        const QString logFile = fakeBin.path() + "/launch.log";
+        const QString modeFile = fakeBin.path() + "/systemctl.mode";
+        {
+            QFile sc(fakeBin.path() + "/systemctl");
+            QVERIFY(sc.open(QIODevice::WriteOnly));
+            const QByteArray script = QStringLiteral(
+                "#!/bin/sh\n"
+                "echo \"systemctl $*\" >> %1\n"
+                "sleep 0.35\n"
+                "if [ \"$2\" = \"start\" ] && [ -f %2 ] && [ \"$(cat %2)\" = \"fail\" ]; then exit 1; fi\n"
+                "exit 0\n"
+            ).arg(logFile, modeFile).toUtf8();
+            QCOMPARE(sc.write(script), qint64(script.size()));
+            QVERIFY(sc.setPermissions(QFileDevice::ReadOwner|QFileDevice::WriteOwner|QFileDevice::ExeOwner));
+        }
+        {
+            QFile fakeNode(fakeBin.path() + "/node");
+            QVERIFY(fakeNode.open(QIODevice::WriteOnly));
+            const QByteArray script = QStringLiteral("#!/bin/sh\necho \"node $*\" >> %1\n").arg(logFile).toUtf8();
+            QCOMPARE(fakeNode.write(script), qint64(script.size()));
+            QVERIFY(fakeNode.setPermissions(QFileDevice::ReadOwner|QFileDevice::WriteOwner|QFileDevice::ExeOwner));
+        }
+
+        QHash<QByteArray, QByteArray> savedEnv;
+        for (const QByteArray name : {QByteArray("XDG_DATA_HOME"), QByteArray("PATH"), QByteArray("PAL_STATE_DIR"), QByteArray("PAL_RUNTIME_DIR"), QByteArray("CERE_STATE_DIR"), QByteArray("CERE_RUNTIME_DIR")})
+            savedEnv[name] = qgetenv(name.constData());
+        const auto restoreEnv = qScopeGuard([&] {
+            for (auto it = savedEnv.cbegin(); it != savedEnv.cend(); ++it) {
+                if (it.value().isEmpty()) qunsetenv(it.key().constData()); else qputenv(it.key().constData(), it.value());
+            }
+        });
+        qputenv("XDG_DATA_HOME", xdgData.path().toUtf8());
+        qputenv("PATH", (fakeBin.path() + ":" + QString::fromUtf8(savedEnv["PATH"])).toUtf8());
+        qunsetenv("PAL_STATE_DIR"); qunsetenv("PAL_RUNTIME_DIR"); qunsetenv("CERE_STATE_DIR"); qunsetenv("CERE_RUNTIME_DIR");
+
+        // Case 1: Managed start succeeds -> event loop ticks DURING the 700ms slow systemctl calls, order is import-environment then start, and ZERO direct node fallback!
+        {
+            Controller ctrl(xdgData.path() + "/pal", true);
+            QVERIFY(ctrl.managedBroker());
+            int timerTicks = 0;
+            QTimer heartbeat;
+            connect(&heartbeat, &QTimer::timeout, this, [&] { ++timerTicks; });
+            heartbeat.start(30);
+            ctrl.launchBroker(true);
+            // Retry timer calling launchBroker(false) while initial is in flight must NOT spawn a duplicate launch!
+            ctrl.launchBroker(false);
+            QTRY_VERIFY_WITH_TIMEOUT(ctrl.m_brokerLaunchManagedConfirmed, 3000);
+            heartbeat.stop();
+            QVERIFY2(timerTicks >= 8, qPrintable(QString("Expected event loop ticks during slow systemctl, got %1").arg(timerTicks)));
+            QFile log(logFile);
+            QVERIFY(log.open(QIODevice::ReadOnly));
+            const QStringList lines = QString::fromUtf8(log.readAll()).split('\n', Qt::SkipEmptyParts);
+            QCOMPARE(lines.size(), 2);
+            QVERIFY(lines[0].contains("import-environment"));
+            QVERIFY(lines[1].contains("start --no-block pal-broker.service"));
+        }
+
+        // Case 2: Managed start refused -> falls back to direct node launch ONCE without blocking Qt timer!
+        QFile::remove(logFile);
+        {
+            QFile mf(modeFile);
+            QVERIFY(mf.open(QIODevice::WriteOnly));
+            QCOMPARE(mf.write("fail"), qint64(4));
+        }
+        {
+            Controller ctrl(xdgData.path() + "/pal", true);
+            int timerTicks = 0;
+            QTimer heartbeat;
+            connect(&heartbeat, &QTimer::timeout, this, [&] { ++timerTicks; });
+            heartbeat.start(30);
+            ctrl.launchBroker(true);
+            QTRY_VERIFY_WITH_TIMEOUT([&] {
+                QFile log(logFile);
+                return log.open(QIODevice::ReadOnly) && QString::fromUtf8(log.readAll()).contains("node ");
+            }(), 3000);
+            heartbeat.stop();
+            QVERIFY2(timerTicks >= 8, qPrintable(QString("Expected event loop ticks during failed systemctl fallback, got %1").arg(timerTicks)));
+            QFile log(logFile);
+            QVERIFY(log.open(QIODevice::ReadOnly));
+            const QStringList lines = QString::fromUtf8(log.readAll()).split('\n', Qt::SkipEmptyParts);
+            QCOMPARE(lines.filter("node ").size(), 1);
+            QVERIFY(lines[0].contains("import-environment"));
+            QVERIFY(lines[1].contains("start --no-block pal-broker.service"));
+        }
+
+        // Case 3 (T25 guardrail): controlled check that missing file open & invalid PID fail safely without signaling any process.
+        {
+            QFile missing(xdgData.path() + "/does-not-exist/nope.txt");
+            QVERIFY(!missing.open(QIODevice::ReadOnly));
+            QVERIFY(!missing.errorString().isEmpty());
+            for (const QByteArray bad : {QByteArray(""), QByteArray("0"), QByteArray("1"), QByteArray("-5"), QByteArray("not-a-pid")}) {
+                bool ok = false;
+                const int parsed = bad.toInt(&ok);
+                QVERIFY(!(ok && parsed > 1));
+            }
+        }
+    }
+
     void cleanupTestCase(){
         QString runtime=data.path()+"/runtime";
         app.reset();

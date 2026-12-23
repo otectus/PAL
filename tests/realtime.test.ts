@@ -132,3 +132,75 @@ test('Azure v1 realtime uses the reviewed resource and deployment for both auth 
   assert.deepEqual(codec.connection(config,{route,key:()=> 'identity',token:async()=> 'fresh'},'fresh').headers,{Authorization:'Bearer fresh'});
   assert.throws(()=>codec.connection(config,{route:()=>({...route(),variant:'legacy'}),key:()=> 'key'},'key'),/v1/);
 });
+
+test('PAL-001 desktop realtime ownership tracks unresolved starts per client, releases on close and isolates concurrent clients', async t => {
+  const { mkdtemp, rm } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { Core } = await import('../broker/core.ts');
+  const { Store } = await import('../broker/store.ts');
+  const root = await mkdtemp(join(tmpdir(), 'pal-rt-owner-'));
+  const core = new Core(new Store(join(root, 'state')), () => ({ async send() {}, async interrupt() {}, async close() {} }) as any);
+  t.after(async () => { await core.close(); await rm(root, { recursive: true, force: true }); });
+
+  const sockets: FakeSocket[] = [];
+  (core.realtime.transport as any).makeSocket = () => {
+    const socket = new FakeSocket();
+    sockets.push(socket);
+    return socket;
+  };
+  let stopCount = 0;
+  const origStop = core.realtime.transport.stop.bind(core.realtime.transport);
+  core.realtime.transport.stop = (id: string) => {
+    const existed = origStop(id);
+    if (existed) stopCount++;
+    return existed;
+  };
+  core.credentials.update('openai', 'sk-test-openai-key');
+  core.credentials.update('xai', 'xai-test-key');
+  const convA = await core.create({ provider: 'openai', model: 'gpt-realtime', cwd: root, trusted: true, title: 'Voice A' });
+  const convB = await core.create({ provider: 'xai', model: 'grok-voice-latest', cwd: root, trusted: true, title: 'Voice B' });
+
+  core.realtime.registerDesktopOwner('client-a');
+  core.realtime.registerDesktopOwner('client-b');
+
+  // 1) Unresolved start: client A disconnects while transport.start is awaiting socket open.
+  const pendingStart = core.realtime.rpc('realtime.start', { conversationId: convA.id, model: 'gpt-realtime' }, 'client-a');
+  await tick();
+  assert.equal(sockets.length, 1);
+  core.realtime.releaseDesktopOwner('client-a');
+  // Opening late must still fail and leave zero active sessions.
+  sockets[0].open();
+  await assert.rejects(pendingStart, /Realtime|closed|disconnected/i);
+  assert.deepEqual(core.realtime.transport.status(), []);
+
+  // 2) Concurrent clients: client A2 and client B both start sessions; client B cannot stop A2, and releasing A2 preserves B.
+  core.realtime.registerDesktopOwner('client-a2');
+  const startA = core.realtime.rpc('realtime.start', { conversationId: convA.id, model: 'gpt-realtime' }, 'client-a2');
+  const startB = core.realtime.rpc('realtime.start', { conversationId: convB.id, model: 'grok-voice-latest' }, 'client-b');
+  await tick();
+  sockets[1].open();
+  sockets[2].open();
+  const resA = await startA as { sessionId: string };
+  const resB = await startB as { sessionId: string };
+  assert.equal(core.realtime.transport.status().length, 2);
+
+  // Client B cannot stop or send audio to client A2's session.
+  await assert.rejects(core.realtime.rpc('realtime.stop', { sessionId: resA.sessionId }, 'client-b'), /does not own/);
+  await assert.rejects(core.realtime.rpc('realtime.audio', { sessionId: resA.sessionId, audio: Buffer.from('pcm').toString('base64') }, 'client-b'), /does not own/);
+
+  // Releasing client A2 stops only A2's session once; client B remains active.
+  const stopsBefore = stopCount;
+  core.realtime.releaseDesktopOwner('client-a2');
+  assert.equal(stopCount, stopsBefore + 1);
+  assert.deepEqual(core.realtime.transport.status().map(s => s.sessionId), [resB.sessionId]);
+
+  // Repeated stop for already-stopped A2 is a no-op (at most one logical stop).
+  const again = await core.realtime.rpc('realtime.stop', { sessionId: resA.sessionId }, 'client-a2');
+  assert.equal(again, false);
+  assert.equal(stopCount, stopsBefore + 1);
+
+  // Client B can stop its own session cleanly.
+  assert.equal(await core.realtime.rpc('realtime.stop', { sessionId: resB.sessionId }, 'client-b'), true);
+  assert.deepEqual(core.realtime.transport.status(), []);
+});

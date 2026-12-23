@@ -762,7 +762,7 @@ private fun LibraryTab(repository: PALRepository, state: MobileState, activity: 
                 } }) { Text("Send original PDF") }
                 if (state.supports("owner.originalFiles.list")) OutlinedButton({ originalFilesOpen = true }) { Text("Provider PDF copies…") }
                 OutlinedButton({ latest?.str("versionId")?.let { useInCodeLab(id,it) } }, enabled = !latest?.str("versionId").isNullOrBlank()) { Text("Use in Code Lab") }
-                if (state.supports("owner.providerInference.run") || state.supports("owner.providerInference.mistralOcr")) OutlinedButton({ latest?.let { inference = current to it } }) { Text("Provider analysis") }
+                if (state.supports("owner.providerInference.run") || (latest?.str("mime") == "application/pdf" && state.supports("owner.providerInference.mistralOcr"))) OutlinedButton({ latest?.let { inference = current to it } }) { Text("Provider analysis") }
                 if (state.supports("owner.voice.transcribeArtifact") && latest?.str("mime") in setOf("audio/wav", "audio/x-wav", "audio/wave")) OutlinedButton({ latest?.let { transcribing = current to it } }) { Text("Cloud transcription…") }
                 OutlinedButton({ scope.launch { runCatching { repository.mutate("workbench.artifacts.update", buildJsonObject { put("sessionId", sessionId); put("artifactId", id); put("pinned", !current.isTrue("pinned")) }) }.onSuccess { info = if (current.isTrue("pinned")) strings.getString(R.string.work_unpinned) else strings.getString(R.string.session_pinned); load() }.onFailure { error = it.message } } }) { Text(if (current.isTrue("pinned")) stringResource(R.string.work_unpin) else stringResource(R.string.work_pin)) }
             }

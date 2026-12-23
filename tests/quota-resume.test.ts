@@ -748,3 +748,27 @@ async function phone(t: any, h: Harness) {
   await gateway.local('remote.confirmPair', { response, sas: review.sas, confirmed: true, projectPaths: [h.project], caps: ['chat.read', 'chat.write', 'providers.execute'], categories: [], scriptIds: [] });
   return { dto: (id: string) => gateway.router.sessionDto(gateway.registry.live(deviceId)!, h.core.store.session(id)) as any };
 }
+
+test('T18 (PAL-023) claudeResetText resolves wall times by exact calendar round-trip across DST gap, repeated fall-back hour, invalid dates and year rollover', () => {
+  const horizon = 8 * 24 * 3_600_000;
+  // 1) Spring-forward gap: 2026-03-08 05:20 UTC = 00:20 EST in America/New_York. 02:30 does not exist -> undefined (must NOT become 01:30!).
+  const beforeGap = Date.UTC(2026, 2, 8, 5, 20, 0);
+  assert.equal(claudeResetText('resets 2:30am (America/New_York)', beforeGap, horizon), undefined);
+  assert.equal(claudeResetText('resets Mar 8, 2:30am (America/New_York)', beforeGap, horizon), undefined);
+
+  // 2) Fall-back repeated hour: 2026-11-01 05:45 UTC = 01:45 EDT (first 01:30 at 05:30 UTC already passed; second 01:30 EST is 06:30 UTC!).
+  const duringFallback = Date.UTC(2026, 10, 1, 5, 45, 0);
+  assert.equal(claudeResetText('resets 1:30am (America/New_York)', duringFallback, horizon), Date.UTC(2026, 10, 1, 6, 30, 0));
+  assert.equal(claudeResetText('resets Nov 1, 1:30am (America/New_York)', duringFallback, horizon), Date.UTC(2026, 10, 1, 6, 30, 0));
+  // Earlier on 2026-11-01 at 05:10 UTC = 01:10 EDT: first 01:30 EDT is still upcoming at 05:30 UTC!
+  assert.equal(claudeResetText('resets 1:30am (America/New_York)', Date.UTC(2026, 10, 1, 5, 10, 0), horizon), Date.UTC(2026, 10, 1, 5, 30, 0));
+
+  // 3) Invalid calendar date rejected: February 30 must NEVER roll over to March 2!
+  assert.equal(claudeResetText('resets Feb 30, 9am (America/New_York)', Date.UTC(2026, 1, 27, 12, 0, 0), horizon), undefined);
+  assert.equal(claudeResetText('resets Feb 29, 9am (UTC)', Date.UTC(2026, 1, 27, 12, 0, 0), horizon), undefined);
+
+  // 4) Ordinary reset, next-day passed reset, and December -> January year rollover still work.
+  assert.equal(claudeResetText('resets 2:15pm (America/New_York)', Date.UTC(2026, 5, 10, 15, 0, 0), horizon), Date.UTC(2026, 5, 10, 18, 15, 0));
+  assert.equal(claudeResetText('resets 9am (UTC)', Date.UTC(2026, 5, 10, 15, 0, 0), horizon), Date.UTC(2026, 5, 11, 9, 0, 0));
+  assert.equal(claudeResetText('resets Jan 2, 9am (UTC)', Date.UTC(2026, 11, 31, 20, 0, 0), horizon), Date.UTC(2027, 0, 2, 9, 0, 0));
+});

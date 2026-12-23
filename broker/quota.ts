@@ -138,12 +138,41 @@ export function claudeLimit(info: any): { windows: QuotaWindow[] } | { refused: 
 }
 
 const months = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
-/** The UTC instant of a wall-clock time in a zone, with one correction across a daylight-saving change. */
-function zoned(year: number, month: number, day: number, hour: number, minute: number, zone: string): number {
-  const wall = Date.UTC(year, month, day, hour, minute);
-  let utc = wall - localTime(wall, zone).offsetSeconds * 1000;
-  utc = wall - localTime(utc, zone).offsetSeconds * 1000;
-  return utc;
+const pad2 = (n: number) => String(n).padStart(2, '0');
+function validCalendarDate(year: number, month1: number, day: number): boolean {
+  if (!Number.isInteger(year) || !Number.isInteger(month1) || !Number.isInteger(day)) return false;
+  if (month1 < 1 || month1 > 12 || day < 1 || day > 31) return false;
+  const check = new Date(Date.UTC(year, month1 - 1, day));
+  return check.getUTCFullYear() === year && check.getUTCMonth() === month1 - 1 && check.getUTCDate() === day;
+}
+function addCalendarDays(year: number, month1: number, day: number, offset: number): [number, number, number] {
+  const shifted = new Date(Date.UTC(year, month1 - 1, day + offset));
+  return [shifted.getUTCFullYear(), shifted.getUTCMonth() + 1, shifted.getUTCDate()];
+}
+/**
+ * Resolves every exact UTC instant matching the requested local calendar date and HH:MM in `zone`
+ * (0 for a DST gap, 1 normally, 2 for a repeated fall-back wall time), sorted ascending (T18 / PAL-023).
+ */
+function resolveZonedWallTimes(year: number, month1: number, day: number, hour: number, minute: number, zone: string): number[] {
+  if (!validCalendarDate(year, month1, day)) return [];
+  const wall = Date.UTC(year, month1 - 1, day, hour, minute);
+  const expectedDate = `${String(year).padStart(4, '0')}-${pad2(month1)}-${pad2(day)}`;
+  const expectedTime = `${pad2(hour)}:${pad2(minute)}:00`;
+  const offsets = new Set<number>();
+  for (const deltaMs of [-36 * 3_600_000, -12 * 3_600_000, 0, 12 * 3_600_000, 36 * 3_600_000]) {
+    try { offsets.add(localTime(wall + deltaMs, zone).offsetSeconds); } catch {}
+  }
+  const matches = new Set<number>();
+  for (const offsetSeconds of offsets) {
+    const candidate = wall - offsetSeconds * 1000;
+    try {
+      const roundTrip = localTime(candidate, zone);
+      if (roundTrip.date === expectedDate && roundTrip.time === expectedTime) {
+        matches.add(candidate);
+      }
+    } catch {}
+  }
+  return [...matches].sort((a, b) => a - b);
 }
 /** "3pm", "3:30pm", "15:00", "Dec 1, 9am" or "Dec 1 at 9am", with "(Zone/Name)" after it: the next such instant within `horizonMs`. */
 export function claudeResetText(text: string, now: number, horizonMs: number, systemZone?: string): number | undefined {
@@ -154,12 +183,32 @@ export function claudeResetText(text: string, now: number, horizonMs: number, sy
   if (minute > 59 || hour > 23 || meridiem && (hour < 1 || hour > 12)) return undefined;
   if (meridiem) hour = hour % 12 + (meridiem === 'pm' ? 12 : 0);
   const today = localTime(now, zone), [year, month, day] = today.date.split('-').map(Number);
-  const candidates: number[] = [];
+  const [nowHour, nowMinute] = today.time.split(':').map(Number);
+  const eligible = (candidate: number) => candidate > now - 60_000 && candidate - now <= horizonMs;
   if (match[1]) {
-    const target = months.indexOf(match[1].toLowerCase()), date = Number(match[2]);
-    for (const y of [year, year + 1]) candidates.push(zoned(y, target, date, hour, minute, zone));
-  } else for (let offset = 0; offset <= 8; offset++) candidates.push(zoned(year, month - 1, day + offset, hour, minute, zone));
-  return candidates.find(candidate => candidate > now - 60_000 && candidate - now <= horizonMs);
+    const targetMonth = months.indexOf(match[1].toLowerCase()) + 1, targetDay = Number(match[2]);
+    const candidates: number[] = [];
+    for (const y of [year, year + 1]) {
+      if (!validCalendarDate(y, targetMonth, targetDay)) continue;
+      const instants = resolveZonedWallTimes(y, targetMonth, targetDay, hour, minute, zone);
+      // If an upcoming explicitly named date/time falls in a DST gap, return unknown to the estimator.
+      if (!instants.length && (y > year || targetMonth > month || (targetMonth === month && (targetDay > day || (targetDay === day && hour * 60 + minute >= nowHour * 60 + nowMinute - 1))))) {
+        return undefined;
+      }
+      candidates.push(...instants);
+    }
+    return candidates.sort((a, b) => a - b).find(eligible);
+  }
+  const targetMinutes = hour * 60 + minute, currentMinutes = nowHour * 60 + nowMinute;
+  for (let offset = 0; offset <= 8; offset++) {
+    const [cy, cm, cd] = addCalendarDays(year, month, day, offset);
+    const instants = resolveZonedWallTimes(cy, cm, cd, hour, minute, zone);
+    const hit = instants.find(eligible);
+    if (hit !== undefined) return hit;
+    // If an upcoming local time falls in a DST gap (no exact wall-clock instant on that day), return unknown rather than shifting to another day.
+    if (!instants.length && (offset > 0 || targetMinutes >= currentMinutes - 1)) return undefined;
+  }
+  return undefined;
 }
 /**
  * The narrow fallback for a Claude Code version whose stream carried no structured rejection: only the CLI's own

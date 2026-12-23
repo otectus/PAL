@@ -50,3 +50,12 @@ test('W04 Health shows a previous shutdown that could not confirm its work finis
   writeFileSync(join(core.store.directory, 'last-shutdown.json'), JSON.stringify({ at: 2, confirmed: true, problems: [] }));
   assert.equal(healthReport(core).previousShutdown?.confirmed, true);
 });
+
+test('PAL-029 concurrent shutdown calls on Core share one ordered close promise', async t => {
+  const { core } = await broker(t);
+  const first = core.close();
+  const second = core.close();
+  assert.equal(first, second);
+  await Promise.all([first, second]);
+  assert.equal(core.closed, true);
+});

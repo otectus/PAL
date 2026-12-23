@@ -383,3 +383,36 @@ test('specialized catalogs use the provider endpoint and preserve operation boun
   assert.deepEqual((await apiModels('openai',mixed,'research')).map(m=>m.id),['o3-deep-research']);
   assert.deepEqual((await apiModels('openai',mixed,'chat')).map(m=>m.id),['gpt-5']);
 });
+
+test('T17 (PAL-022) consumeProviderSse exits immediately at [DONE], drops trailing bytes, cancels reader without waiting for EOF and preserves normal EOF/non-terminal markers', async () => {
+  const enc = new TextEncoder();
+  // 1) Controlled stream with valid delta + [DONE] + trailing event in SAME packet, and NO EOF!
+  let cancelled = false;
+  const received: any[] = [];
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(enc.encode('data: {"delta":"hello"}\r\n\r\n'));
+      controller.enqueue(enc.encode(': [DONE]\r\n\r\n')); // comment must NOT terminate
+      controller.enqueue(enc.encode('data: {"text":"[DONE]"}\r\n\r\n')); // [DONE] inside JSON must NOT terminate
+      controller.enqueue(enc.encode('data: [DO'));
+      controller.enqueue(enc.encode('NE]\r\n\r\ndata: {"after":"must-not-deliver"}\r\n\r\n'));
+      // Deliberately NEVER calls controller.close()!
+    },
+    cancel() { cancelled = true; },
+  });
+  await Promise.race([
+    consumeSse(new Response(stream), v => received.push(v)),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('consumeProviderSse hung waiting for EOF after [DONE]')), 500)),
+  ]);
+  assert.equal(cancelled, true, 'reader cancelled on early [DONE] exit');
+  assert.deepEqual(received, [{ delta: 'hello' }, { text: '[DONE]' }]);
+
+  // 2) Normal EOF without trailing newline still flushes final buffered JSON event.
+  const eofReceived: any[] = [];
+  await consumeSse(new Response('data: {"eof":true}'), v => eofReceived.push(v));
+  assert.deepEqual(eofReceived, [{ eof: true }]);
+
+  // 3) Pre-terminal invalid JSON throws; size budget throws cleanly.
+  await assert.rejects(() => consumeSse(new Response('data: {bad\n\ndata: [DONE]\n\n'), () => {}), /invalid stream/);
+  await assert.rejects(() => consumeSse(new Response('data: {"x":"' + 'a'.repeat(100) + '"}\n\n'), () => {}, () => {}, 32), /size limit/);
+});

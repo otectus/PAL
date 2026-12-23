@@ -53,8 +53,21 @@
       <div><h2 id="title">Choose a conversation</h2><p id="about" class="muted"></p></div>
       <button type="button" id="stop" hidden>Stop</button>
     </div>
+    <div id="quotaWait" class="banner" hidden>
+      <p id="quotaWaitText"></p>
+      <button type="button" id="cancelWait" class="quiet" hidden>Cancel auto-resume</button>
+    </div>
+    <div id="commandBanner" class="banner" hidden>
+      <p id="commandBannerText"></p>
+      <div class="row">
+        <button type="button" id="recheckCommand" class="quiet" hidden>Recheck status</button>
+        <button type="button" id="dismissCommand" class="quiet" hidden>Dismiss after review</button>
+      </div>
+    </div>
     <button type="button" id="earlier" class="quiet" hidden>Earlier messages</button>
-    <ol id="messages" aria-live="polite" aria-relevant="additions"></ol>
+    <p id="historyStatus" class="muted" hidden></p>
+    <ol id="messages"></ol>
+    <p id="liveStatus" class="hidden" role="status" aria-live="polite"></p>
     <p id="notice" class="problem" role="alert" hidden></p>
     <form id="composer" hidden>
       <label class="hidden" for="text">Message</label>

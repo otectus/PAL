@@ -13,7 +13,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasText
-import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -92,7 +92,18 @@ class MediaScreenTest {
         compose.onNodeWithText(resources.getString(R.string.media_not_kept)).assertIsDisplayed(); compose.onNodeWithText(resources.getString(R.string.media_clip)).assertDoesNotExist()
         var started = 0
         content(text = null, lines = emptyList(), transcribe = { started++ })
+        compose.onNodeWithText(resources.getString(R.string.media_no_transcript)).assertIsDisplayed()
         compose.onNodeWithText(resources.getString(R.string.media_transcribe)).performClick(); compose.waitForIdle(); assertEquals(1, started)
+        // Unavailable recording disables playback loading, reports missing audio, and offers setup note when transcription is unavailable.
+        content(
+            value = json("""{"recording":{"artifactId":"r","versionId":"w","name":"Talk.wav","mime":"audio/wav","bytes":256044,"video":false,"available":false},"transcripts":[],"canTranscribe":false}"""),
+            text = null,
+            lines = emptyList(),
+        )
+        compose.onNode(hasText(resources.getString(R.string.media_load, "|").substringBefore("|"), substring = true)).assertIsNotEnabled()
+        compose.onNodeWithText(resources.getString(R.string.media_missing)).assertIsDisplayed()
+        compose.onNodeWithText(resources.getString(R.string.media_no_transcript)).assertIsDisplayed()
+        compose.onNodeWithText(resources.getString(R.string.media_set_up)).assertIsDisplayed()
     }
     @Test fun correctionsSendOnlyChangedLinesAndClipsNeedAValidPart() {
         var edits: List<Pair<Int, String>>? = null

@@ -100,13 +100,33 @@ class SecureStore(context: Context) {
         }
     } }
 
-    suspend fun write(value: CachedState) = mutex.withLock { withContext(Dispatchers.IO) {
-        val clear = WireCodec.json.encodeToString(CachedState.serializer(), value).toByteArray()
+    suspend fun write(value: CachedState) = writeEncoded(WireCodec.json.encodeToString(CachedState.serializer(), value).toByteArray())
+
+    /** Writes pre-encoded UTF-8 JSON bytes sealed with versioned AES-GCM atomically. */
+    suspend fun writeEncoded(clear: ByteArray) = mutex.withLock { withContext(Dispatchers.IO) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key()) }
         val encrypted = byteArrayOf(1) + cipher.iv + cipher.doFinal(clear)
         val output = file.startWrite()
         try { output.write(encrypted); file.finishWrite(output) } catch (error: Throwable) { file.failWrite(output); throw error }
     } }
+
+    /** Actual encrypted byte sizes on disk for the requested distinct blob IDs (excluding temporary atomic files). */
+    suspend fun blobDiskSizes(ids: Set<String>): Map<String, Long> = mutex.withLock { withContext(Dispatchers.IO) {
+        if (ids.isEmpty()) return@withContext emptyMap()
+        val out = HashMap<String, Long>(ids.size)
+        for (id in ids) {
+            if (!id.matches(Regex("[0-9a-f-]{36}"))) continue
+            val f = blob(id)
+            if (f.isFile) out[id] = f.length()
+        }
+        out
+    } }
+
+    companion object {
+        /** 1-byte payload version + 12-byte GCM IV + 16-byte GCM authentication tag. */
+        const val ENCRYPTION_FRAMING_BYTES = 1L + 12L + 16L
+        fun encryptedSize(plaintextBytes: Int): Long = plaintextBytes.toLong() + ENCRYPTION_FRAMING_BYTES
+    }
 
     /** Written whole or not at all: a crash mid-write leaves no partial image behind. */
     suspend fun writeBlob(id: String, clear: ByteArray) = mutex.withLock { withContext(Dispatchers.IO) {

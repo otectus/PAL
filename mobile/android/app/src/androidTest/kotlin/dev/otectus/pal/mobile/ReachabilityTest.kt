@@ -20,7 +20,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.captureToImage
-import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -265,5 +265,46 @@ class ReachabilityTest {
         PhoneShortcuts.publish(context, true); assertEquals(setOf("inbox", "new"), manager.dynamicShortcuts.map { it.id }.toSet())
         assertTrue(manager.dynamicShortcuts.all { it.intent?.action in setOf(MainActivity.ACTION_OPEN_INBOX, MainActivity.ACTION_NEW_SESSION) })
         PhoneShortcuts.publish(context, false); assertTrue(manager.dynamicShortcuts.isEmpty())
+    }
+
+    @Test fun cellularAndVpnPolicyTracksArrivalLossAndBoundedTimeout() {
+        var unregistered = 0
+        awaitValidatedCellularAndVpn<String>(timeoutMs = 1_000L) { tracker ->
+            Thread {
+                Thread.sleep(20)
+                tracker.update("cell-1", ValidatedTransportFlags(cellular = true, vpn = false))
+                Thread.sleep(20)
+                tracker.update("vpn-1", ValidatedTransportFlags(cellular = false, vpn = true))
+            }.start()
+            return@awaitValidatedCellularAndVpn { unregistered++ }
+        }
+        assertEquals(1, unregistered)
+
+        // Network loss before both are present must be reflected and callback must still unregister.
+        var lossUnregistered = 0
+        val lossFailure = runCatching {
+            awaitValidatedCellularAndVpn<String>(timeoutMs = 150L) { tracker ->
+                tracker.update("cell-1", ValidatedTransportFlags(cellular = true, vpn = false))
+                tracker.remove("cell-1")
+                tracker.update("vpn-1", ValidatedTransportFlags(cellular = false, vpn = true))
+                return@awaitValidatedCellularAndVpn { lossUnregistered++ }
+            }
+        }.exceptionOrNull()
+        assertEquals(1, lossUnregistered)
+        assertTrue("Expected missing cellular error, got $lossFailure", lossFailure?.message?.contains("cellular") == true)
+
+        // Bounded timeout when VPN never arrives still unregisters unconditionally.
+        var timeoutUnregistered = 0
+        val started = System.nanoTime()
+        val timeoutFailure = runCatching {
+            awaitValidatedCellularAndVpn<String>(timeoutMs = 120L) { tracker ->
+                tracker.update("cell-1", ValidatedTransportFlags(cellular = true, vpn = false))
+                return@awaitValidatedCellularAndVpn { timeoutUnregistered++ }
+            }
+        }.exceptionOrNull()
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000L
+        assertEquals(1, timeoutUnregistered)
+        assertTrue("Expected bounded timeout, took ${elapsedMs}ms", elapsedMs < 1_000L)
+        assertTrue("Expected missing VPN error, got $timeoutFailure", timeoutFailure?.message?.contains("VPN") == true)
     }
 }

@@ -4,6 +4,30 @@ Notable changes to PAL, the desktop application and its broker, and to PAL Mobil
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-22
+
+### Security
+
+- Updated locked transitive and runtime Node dependencies (`ws` 8.23.4, `domutils` 4.1.2, `hono` 4.13.28, `semver` 7.8.6, `cross-spawn` 7.1.2, `css-what` 8.1.0, `dom-serializer` 3.2.0, `entities` 9.0.0) so both `npm audit --omit=dev` and full `npm audit` report zero advisories, backed by a CI audit gate and dated disposition record in [docs/REVIEW.md](docs/REVIEW.md).
+
+### Changed
+
+- **Desktop startup and voice responsiveness.** Moved systemd broker launch/fallback and desktop realtime audio capture/playback startup off the Qt event loop onto asynchronous `QProcess` lifecycles with bounded timers.
+- **Browser companion.** Replaced full-transcript DOM rebuilds with ID-keyed incremental patching coalesced per animation frame, explicit prepend scroll anchoring, tail-only auto-follow, compact status-only live announcements, explicit PAL attribution for delegated/continuation messages, and local quota-wait display with `sessions.stop` cancellation.
+- **Android cache and editing performance.** Cached per-draft UTF-8 weights and immutable history weights in memory so composer edits and scrolling avoid re-encoding retained history, while enforcing the 20 MiB encrypted storage budget accurately at commit time (counting final serialized state + encryption framing + distinct referenced encrypted blobs once) with post-commit unreferenced blob deletion.
+- **Broker remote reads and architecture.** Replaced full catalog scans in single-session remote reads and parent walks with direct `Store.findSession` lookups and lazy per-broadcast message projection; removed the runtime module cycle between `broker/workspace/tools.ts` and `broker/workbench.ts`.
+- **CI and verification.** Aligned all Node test commands and CI workflows with the `--import ./tests/fixtures/memory-environment.ts` preload; added a required headless Chrome browser companion job, distinct `ABSENT`/`EMPTY`/`SKIPPED`/`FAILED` JUnit/browser validation in `tools/ci-test-report.mjs --validate`, and consistent Node 24-compatible `actions/upload-artifact` v7.0.2 SHA pins across desktop and mobile workflows.
+
+### Fixed
+
+- **Desktop realtime voice and deferred send.** Bound desktop realtime microphone sessions to their originating local client, surface, conversation, and connection generation so hiding, switching, or disconnecting tears down capture and playback cleanly without affecting another surface. Captured an immutable send intent before waiting on draft autosave so edits, switches, or failed saves never dispatch stale or unintended messages.
+- **Desktop state hydration and message copy.** Staged partial broker snapshots atomically with decimal revision ordering and `state.field` validation so stalled or incomplete hydration never overwrites live state or unauthoritatively runs quit-stop; guarded multi-chunk message copy with `expectedRevision` (`REVISION_CONFLICT` on mid-copy edits) and exact serialized byte-budget enforcement in `messagePage`.
+- **Desktop broker startup and shutdown.** Awaited local listener binding before advertising readiness and verified socket path inode/PID ownership on shutdown so a replaced socket path is never unlinked.
+- **Provider streaming and quota scheduling.** Ended SSE consumption immediately upon receiving `[DONE]` without waiting for transport EOF, and resolved textual Claude quota reset times via exact calendar/zone round-trip matching across DST transitions and invalid dates.
+- **Browser companion correctness and privacy.** Serialized pairing and reconnect attempts with bounded inboxes, attempt generations, synchronous local privacy reset before key removal, and `SCOPE_CHANGED` / `AUTH_REVOKED` handling; fixed conversation selection races (A–B–A), `sessions.batch` catalog pagination, 30 s command timeouts with `commands.status` reconciliation, and per-conversation draft isolation with desktop-draft conflict review.
+- **Android protocol parity, terminal, history, search, and warnings.** Advertised `provider.inference.v1` and `provider.bridge.v1`, fixed the xAI collections operation gate (`owner.xaiCollections.list`), and enforced per-operation gating and scope-loss dismissal across Provider Inference, LiteLLM Bridge, and xAI Collections; bound terminal input queues and history snapshots to active lease and attachment generations; persisted non-sensitive send-cleanup evidence for atomic offline send reconciliation; preserved oldest contiguous older-message cursors across refreshes; tracked missing catalog IDs and legacy offsets across pagination batches; isolated concurrent searches by generation; and resolved all 32 Kotlin deprecation/condition warnings across main and instrumentation sources (including `LocalClipboard`, `Icons.AutoMirrored.Filled.List`, callback-backed network checks, and Compose test rule v2).
+- **Native test fixtures.** Checked all file-open, write, resize, and PID-parse results in `tests/ui.cpp` review fixtures, eliminating ignored-return warnings.
+
 ## [2.0.4] - 2026-12-20
 
 ### Added

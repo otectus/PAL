@@ -128,8 +128,14 @@ export class MobileGateway {
     this.stateTimer=setTimeout(()=>{this.stateTimer=undefined;for(const peer of this.peers)if(peer.subscribed&&peer.device)this.event(peer,'snapshot.changed',{});},250);this.stateTimer.unref();
   };
   onMessage=(message:any)=> {
+    let projected:ReturnType<typeof mobileMessage>|undefined;
+    let hasProjected=false;
     for(const peer of this.peers)if(peer.subscribed&&peer.device) {
-      try{this.router.session(peer.device,message.sessionId);this.event(peer,'message.upsert',mobileMessage(this.core.store,message.sessionId,message.id));}catch{}
+      try{
+        this.router.session(peer.device,message.sessionId);
+        if(!hasProjected){projected=mobileMessage(this.core.store,message.sessionId,message.id);hasProjected=true;}
+        this.event(peer,'message.upsert',projected);
+      }catch{}
     }
   };
   // Completion, failure and stop notices for in-scope sessions, plus timers this phone's projects set,

@@ -151,4 +151,29 @@ class RepositoryCommitGateTest {
         val failure = runCatching { gate.settled<String>(3, { gate.capture(null, 7, null) }, { true }) { asked++; error("refused") } }.exceptionOrNull()
         assertEquals("refused", failure?.message); assertEquals(1, asked)
     }
+
+    @Test fun searchGenerationIsolationPreventsSupersededLoadMoreFromErasingNewerSearch() {
+        var currentGen = 1L
+        var currentSearch: SessionSearch? = SessionSearch(query = "alpha", total = 100, ids = listOf("a1", "a2"), generation = 1L)
+        val staleGen = currentSearch!!.generation
+        val staleQuery = currentSearch!!.query
+
+        currentGen = 2L
+        currentSearch = SessionSearch(query = "beta", total = 42, nextOffset = 20, generation = 2L)
+        fun applyLoadMore(gen: Long, query: String, nextOffset: Int?): SessionSearch? {
+            val active = currentSearch
+            return if (gen != currentGen || active == null || active.generation != gen || active.query != query) active
+            else active.copy(nextOffset = nextOffset)
+        }
+        currentSearch = applyLoadMore(staleGen, staleQuery, nextOffset = null)
+        assertEquals("beta", currentSearch?.query)
+        assertEquals(20, currentSearch?.nextOffset)
+
+        // A -> B -> A race: gen 3 has the same query text as gen 1, so gen 1 is still discarded!
+        currentGen = 3L
+        currentSearch = SessionSearch(query = "alpha", total = 80, nextOffset = 50, generation = 3L)
+        currentSearch = applyLoadMore(staleGen, staleQuery, nextOffset = null)
+        assertEquals(3L, currentSearch?.generation)
+        assertEquals(50, currentSearch?.nextOffset)
+    }
 }

@@ -25,6 +25,7 @@ Item {
         const next=Object.assign({},turnPostures)
         if(value&&value.id)next[sessionId]=Object.assign({},value,{session:sessionId});else delete next[sessionId]
         turnPostures=next
+        if(sessionId===App.selectedId){editorGeneration++;cancelPendingSend("Message options changed before sending. Press Send again.")}
     }
     property var webSourceSelections: ({})
     readonly property var webSources: webSourceSelections[App.selectedId] || ({session:App.selectedId,sites:[],exclude:[],recency:""})
@@ -33,6 +34,7 @@ Item {
         const next=Object.assign({},webSourceSelections)
         if(value&&(value.sites?.length||value.exclude?.length||value.recency))next[sessionId]=Object.assign({},value,{session:sessionId});else delete next[sessionId]
         webSourceSelections=next
+        if(sessionId===App.selectedId){editorGeneration++;cancelPendingSend("Search sources changed before sending. Press Send again.")}
     }
     function webConstraints(){const value={};if(webSources.sites.length)value.sites=webSources.sites;if(webSources.exclude.length)value.exclude=webSources.exclude;if(webSources.recency)value.recency=webSources.recency;return value}
     function sourcesLabel(){
@@ -65,7 +67,21 @@ Item {
     }
     property int mentionStart:-1
     property string referencePreview:""
-    onReferencesChanged:referencePreviewTimer.restart()
+    property string referencesSnapshot:"[]"
+    property string originalFilesSnapshot:"[]"
+    onReferencesChanged:{
+        referencePreviewTimer.restart()
+        const key=JSON.stringify(references||[])
+        if(key===referencesSnapshot)return
+        referencesSnapshot=key
+        if(!loadingDraft){editorGeneration++;cancelPendingSend("References changed before sending. Press Send again.")}
+    }
+    onOriginalFilesChanged:{
+        const key=JSON.stringify(originalFiles||[])
+        if(key===originalFilesSnapshot)return
+        originalFilesSnapshot=key
+        if(!loadingDraft){editorGeneration++;cancelPendingSend("Original PDFs changed before sending. Press Send again.")}
+    }
     Timer { id:referencePreviewTimer;interval:250;onTriggered:{if(!chat.references.length||!App.selectedId){chat.referencePreview="";return}
         referenceRpc.call("references.preview",{sessionId:App.selectedId,references:chat.references,text:composer.text},value=>{if(value.error){chat.referencePreview="";return}
             chat.referencePreview=value.ok?"Adds about "+Math.max(1,Math.round(value.characters/1000))+" thousand characters"+(value.images?" and "+value.images+" image"+(value.images===1?"":"s"):"")+" from "+value.labels.join(", ")+(value.notes.length?". "+value.notes.join("; "):"")+".":"Cannot send these references: "+value.problem}) } }
@@ -78,10 +94,18 @@ Item {
         priorFocusItem=Window.window?.activeFocusItem||null
         pendingFocusSession=App.selectedId
     }
+    readonly property string surfaceId: (App.overlay ? "overlay" : "ui") + ":" + (chat.showBackButton ? "compact" : "workspace")
+    readonly property bool surfaceVisible: visible && (!Window.window || Window.window.visible)
+    onSurfaceVisibleChanged: {
+        if (!surfaceVisible) {
+            pendingFocusSession = ""
+            cancelPendingSend("")
+            cancelOrStopRealtime()
+        } else if (pendingAnchor) Qt.callLater(restoreAnchor)
+        else if (follow) Qt.callLater(followLatest)
+    }
     onVisibleChanged: {
         if (!visible) pendingFocusSession = ""
-        else if (pendingAnchor) Qt.callLater(restoreAnchor)
-        else if (follow) Qt.callLater(followLatest)
     }
     Connections { target: WorkbenchState; function onMessageTargetChanged() { Qt.callLater(chat.consumeMessageTarget) } }
     readonly property var agents: App.session.agents || []
@@ -120,15 +144,23 @@ Item {
     onListeningChanged: App.setListening(listening)
     property string sessionId: App.selectedId
     property int realtimeRequest:-1
+    property string realtimeRequestOwner:""
     property string realtimeId:""
     property string realtimeState:"idle"
     readonly property bool realtimeAvailable:["openai","google","xai"].includes(App.session.provider||"")&&!!App.session.model&&!linked
     function startRealtime(){
-        if(realtimeRequest>=0||realtimeId)return
+        if(!surfaceVisible||!App.connected||!App.selectedId||realtimeRequest>=0||realtimeId)return
+        realtimeRequestOwner=App.selectedId
         realtimeState="connecting"
-        realtimeRequest=App.rpc("realtime.start",{conversationId:App.selectedId,model:App.session.model,turnDetection:"server_vad",toolsEnabled:App.session.tools===true})
+        realtimeRequest=App.beginRealtimeStart(chat,App.selectedId,surfaceId,{conversationId:App.selectedId,model:App.session.model,turnDetection:"server_vad",toolsEnabled:App.session.tools===true})
+        if(realtimeRequest<0){realtimeRequestOwner="";realtimeState="idle"}
     }
-    function stopRealtime(){App.stopRealtimeAudio(true);realtimeId="";realtimeState="idle"}
+    function cancelOrStopRealtime(){
+        const hadPending=realtimeRequest>=0,hadActive=!!realtimeId
+        realtimeRequest=-1;realtimeRequestOwner="";realtimeId="";realtimeState="idle"
+        if(hadPending||hadActive)App.cancelRealtimeStart(surfaceId)
+    }
+    function stopRealtime(){cancelOrStopRealtime()}
     property var attachments: []
     property string attachmentBaseline: "[]"
     property var attachmentRequests: ({})
@@ -142,11 +174,18 @@ Item {
     onRecoveryStatusChanged: if(recoveryStatus==="error"||recoveryStatus==="interrupted")inspectRecovery()
     function inspectRecovery(){if(!App.selectedId||!App.connected)return;recoveryOwner=App.selectedId;recoveryRequest=App.rpc("session.recovery",{id:App.selectedId})}
     property string pendingAttachments: "[]"
-    property bool sendAfterSave: false
+    property int editorGeneration: 0
+    property var pendingSendIntent: null
+    function cancelPendingSend(reason){
+        if(!pendingSendIntent)return
+        const owner=pendingSendIntent.sessionId
+        pendingSendIntent=null
+        if(reason&&owner===App.selectedId)setSubmissionError(owner,reason)
+    }
     function attachmentIds() { return attachments.map(a=>a.id) }
     readonly property bool importingAttachments:Object.keys(attachmentRequests).some(id=>attachmentRequests[id]===App.selectedId)
     function draftDirty() { return composer.text!==draftBaseline || JSON.stringify(attachmentIds())!==attachmentBaseline }
-    onAttachmentsChanged: if(draftSession&&!loadingDraft)draftTimer.restart()
+    onAttachmentsChanged: if(draftSession&&!loadingDraft){editorGeneration++;cancelPendingSend("Attachments changed before sending. Press Send again.");draftTimer.restart()}
     function importAttachment(path) {
         if(!App.session.id||chat.linked||!App.connected)return
         if(App.session.temporary){attachmentError="Temporary conversations accept pasted text only.";return}
@@ -493,7 +532,10 @@ Item {
         scroll.contentY=Math.max(scroll.originY,Math.min(scroll.originY+scroll.contentHeight-scroll.height,target))
     }
     onSessionIdChanged: {
-        if(realtimeId)stopRealtime()
+        cancelOrStopRealtime()
+        pendingSendIntent=null
+        referencesSnapshot=JSON.stringify(references||[])
+        originalFilesSnapshot=JSON.stringify(originalFiles||[])
         if(pendingFocusSession!==sessionId)pendingFocusSession=""
         submissionRecovery.close()
         referenceError="";referencePreview=""
@@ -510,12 +552,12 @@ Item {
         draftSession = sessionId
         const incoming = Object.values(draftRequests).find(request => request.session === draftSession)
         loadDraft(incoming?.editor)
-        attachmentError="";sendAfterSave=false;saveQueued=false
+        attachmentError="";saveQueued=false
         activityPanel.expanded=false;trackedAnchor={anchorId:"",anchorOffset:0,atEnd:true}
         restoreView(incoming?.editor?.view || App.session.view)
         Qt.callLater(consumeMessageTarget)
     }
-    Component.onDestruction: { App.setListening(false);saveDraft(true) }
+    Component.onDestruction: { cancelOrStopRealtime();pendingSendIntent=null;App.setListening(false);saveDraft(true) }
     // Below its minimum height the page scrolls, so every control stays reachable.
     Flickable {
         id:chatPage;objectName:"chatPage"
@@ -823,7 +865,7 @@ Item {
                 color: Theme.text; placeholderTextColor: Theme.muted; selectionColor: Theme.selectionFill; selectedTextColor:Theme.selectionInk;font.pixelSize: Theme.message; font.family: Theme.font
                 // Moving to another control keeps the selection, so it survives switching surfaces too.
                 wrapMode: TextEdit.Wrap; selectByMouse: true; persistentSelection: true; background: null
-                onTextChanged: { if(App.session.id&&!chat.loadingDraft)draftTimer.restart();if(!chat.loadingDraft){chat.setSubmissionError(App.selectedId,"");chat.updateMention()} }
+                onTextChanged: { if(App.session.id&&!chat.loadingDraft)draftTimer.restart();if(!chat.loadingDraft){chat.editorGeneration++;const hadIntent=!!chat.pendingSendIntent;chat.setSubmissionError(App.selectedId,"");if(hadIntent)chat.cancelPendingSend("Message changed before sending. Press Send again.");chat.updateMention()} }
                 onCursorPositionChanged: { if(!chat.restoringView&&!chat.restoringEditor&&!chat.loadingDraft)chat.viewPristine=false;chat.trackEditorView();if(!chat.loadingDraft)chat.updateMention() }
                 onSelectionStartChanged:chat.trackEditorView()
                 onSelectionEndChanged:chat.trackEditorView()
@@ -910,7 +952,7 @@ Item {
         CButton { readonly property bool shown:!!chat.realtimeId;visible:shown;text:"Turn";quiet:true;help:"Finish this voice turn";Accessible.name:help;onClicked:App.rpc("realtime.commit",{sessionId:chat.realtimeId}) }
         CButton { readonly property bool shown:!!chat.realtimeId;visible:shown;text:"Interrupt";quiet:true;help:"Interrupt realtime playback";Accessible.name:help;onClicked:{App.interruptRealtimeAudio();App.rpc("realtime.interrupt",{sessionId:chat.realtimeId})} }
         CButton { readonly property bool shown:attachments.length>0;visible:shown;text:chat.width>=Theme.formBreakpoint?"Clear":"×";help:"Clear attachments";Accessible.name:"Clear attachments";onClicked:attachments=[] }
-        CCheckBox { id:searchThisTurn;implicitWidth:implicitContentWidth+leftPadding+rightPadding;implicitHeight:Theme.controlHeight;objectName:"searchThisTurn";readonly property bool shown:chat.providerTrait.webSearch===true&&App.state.settings?.webSearch?.enabled===true;visible:shown;text:chat.width>=Theme.formBreakpoint?"Search web":"Web";enabled:composer.enabled&&(!chat.busy||chat.canSendWhileBusy)&&!App.state.settings?.paused;Accessible.name:"Search web for this message";Accessible.description:"Search uses the next message as a public query, up to 500 characters";ToolTip.visible:hovered;ToolTip.text:Accessible.description;onToggled:chat.viewPristine=false }
+        CCheckBox { id:searchThisTurn;implicitWidth:implicitContentWidth+leftPadding+rightPadding;implicitHeight:Theme.controlHeight;objectName:"searchThisTurn";readonly property bool shown:chat.providerTrait.webSearch===true&&App.state.settings?.webSearch?.enabled===true;visible:shown;text:chat.width>=Theme.formBreakpoint?"Search web":"Web";enabled:composer.enabled&&(!chat.busy||chat.canSendWhileBusy)&&!App.state.settings?.paused;Accessible.name:"Search web for this message";Accessible.description:"Search uses the next message as a public query, up to 500 characters";ToolTip.visible:hovered;ToolTip.text:Accessible.description;onToggled:{chat.viewPristine=false;chat.editorGeneration++;chat.cancelPendingSend("Web search setting changed before sending. Press Send again.")} }
         CButton { id:sourcesButton;objectName:"searchSources";readonly property bool shown:searchThisTurn.shown&&searchThisTurn.checked;visible:shown;quiet:true;implicitHeight:Theme.controlHeight;font.pixelSize:Theme.secondary;text:chat.sourcesLabel();help:"Limit this search to sites or a time range";Accessible.name:"Search sources";onClicked:sourcesDialog.openFor(App.selectedId) }
         CButton { objectName:"turnPostureChip";readonly property bool shown:chat.hasTurnPosture;visible:shown;quiet:true;implicitHeight:Theme.controlHeight;font.pixelSize:Theme.secondary;text:(chat.width>=Theme.formBreakpoint?"Next: ":"")+chat.turnPosture.label+"  ×";help:"The next message uses the "+chat.turnPosture.label+" posture. Click to remove it.";Accessible.name:"Remove the posture for the next message";onClicked:chat.setTurnPosture(App.selectedId,null) }
     }
@@ -919,20 +961,37 @@ Item {
         target:App
         function onResult(id,value){
             if(id!==chat.realtimeRequest)return
-            chat.realtimeRequest=-1
+            const owner=chat.realtimeRequestOwner
+            chat.realtimeRequest=-1;chat.realtimeRequestOwner=""
+            if(value?.stale){chat.realtimeState="idle";return}
             if(value?.error){chat.realtimeState="idle";App.notify(String(value.error.message||value.error));return}
-            const input=value.input||{},output=value.output||{}
-            if(input.codec!=="pcm16"||output.codec!=="pcm16"||!App.startRealtimeAudio(value.sessionId,input.sampleRate||24000,output.sampleRate||24000)){
+            if(!chat.surfaceVisible||!App.connected||owner!==App.selectedId){
                 App.rpc("realtime.stop",{sessionId:value.sessionId});chat.realtimeState="idle";return
             }
-            chat.realtimeId=value.sessionId;chat.realtimeState="listening"
+            const input=value.input||{},output=value.output||{}
+            if(input.codec!=="pcm16"||output.codec!=="pcm16"||!App.startRealtimeAudio(value.sessionId,input.sampleRate||24000,output.sampleRate||24000,chat.surfaceId)){
+                App.rpc("realtime.stop",{sessionId:value.sessionId});chat.realtimeState="idle";return
+            }
+            chat.realtimeId=value.sessionId;chat.realtimeState="starting"
+        }
+        function onRealtimeAudioReady(sessionId){
+            if(sessionId===chat.realtimeId&&chat.realtimeState==="starting")chat.realtimeState="listening"
+        }
+        function onRealtimeAudioStopped(sessionId,reason){
+            if(!sessionId||sessionId===chat.realtimeId){chat.realtimeId="";chat.realtimeState="idle"}
         }
         function onRealtimeEvent(value){
             if(value.sessionId!==chat.realtimeId)return
             const event=value.event||{}
             if(event.type==="state")chat.realtimeState=event.state||chat.realtimeState
             else if(event.type==="error")App.notify(event.message||"Realtime voice failed")
-            if((event.type==="state"&&event.state==="closed")||(event.type==="error"&&event.recoverable===false)){App.stopRealtimeAudio(false);chat.realtimeId=""}
+            if((event.type==="state"&&event.state==="closed")||(event.type==="error"&&event.recoverable===false)){App.stopRealtimeAudio(false);chat.realtimeId="";chat.realtimeState="idle"}
+        }
+        function onStateChanged(){
+            if(!App.connected||App.brokerUnresponsive){
+                if(chat.realtimeRequest>=0||chat.realtimeId){chat.realtimeRequest=-1;chat.realtimeRequestOwner="";chat.realtimeId="";chat.realtimeState="idle"}
+                if(chat.pendingSendIntent)chat.cancelPendingSend("Connection lost before sending. Press Send again.")
+            }
         }
     }
     RowLayout {
@@ -1031,18 +1090,75 @@ Item {
         if(sendKey==="enter")return true
         return sendKey==="ctrlEnter"&&!!(modifiers&Qt.ControlModifier)
     }
-    function send(){
-        if(!draftHydrated||!App.connected||sendRequest>=0||!App.session.id||(busy&&!canSendWhileBusy)||linked||draftConflict||importingAttachments||sendUnconfirmed||!composer.text.trim())return
-        if(Object.keys(draftRequests).some(id=>draftRequests[id].session===draftSession)){sendAfterSave=true;return}
-        draftTimer.stop();pendingText=composer.text;pendingSession=App.selectedId;pendingTurn=App.session.turnId||"";pendingTime=Date.now()
-        pendingAttachments=JSON.stringify(attachmentIds());recordOwn(pendingText,pendingAttachments)
-        const params={id:pendingSession,text:composer.text,attachmentIds:attachmentIds(),webSearch:searchThisTurn.visible&&searchThisTurn.checked,expectedDraftRevision:draftRevision}
-        if(hasTurnPosture)params.posture=turnPosture.id
-        if(params.webSearch&&hasWebSources)params.webConstraints=webConstraints()
-        if(references.length)params.references=references.map(r=>Object.assign({},r))
-        if(originalFiles.length)params.originalFiles=originalFiles.map(file=>file.id)
-        pendingReferences=JSON.stringify(references);pendingOriginalFiles=JSON.stringify(originalFiles);referenceError="";setSubmissionError(pendingSession,"")
+    function captureSendIntent(saveRequestId){
+        const ids=attachmentIds().slice()
+        const refs=references.map(r=>Object.freeze(Object.assign({},r)))
+        const origFiles=originalFiles.map(file=>Object.freeze(Object.assign({},file)))
+        const webOn=searchThisTurn.visible&&searchThisTurn.checked
+        const constraints=webOn&&hasWebSources?webConstraints():null
+        return Object.freeze({
+            sessionId:App.selectedId,
+            saveRequestId:saveRequestId,
+            editorGeneration:editorGeneration,
+            text:composer.text,
+            attachmentIds:Object.freeze(ids),
+            attachmentIdsJson:JSON.stringify(ids),
+            references:Object.freeze(refs),
+            referencesJson:JSON.stringify(references),
+            originalFiles:Object.freeze(origFiles),
+            originalFilesJson:JSON.stringify(originalFiles),
+            posture:hasTurnPosture?turnPosture.id:"",
+            webSearch:webOn,
+            webConstraints:constraints?Object.freeze(constraints):null,
+            webConstraintsJson:JSON.stringify(constraints||{})
+        })
+    }
+    function dispatchCapturedSend(intent,expectedRevision){
+        if(!intent)return
+        if(intent.sessionId!==App.selectedId||intent.sessionId!==draftSession||!surfaceVisible)return
+        const webOn=searchThisTurn.visible&&searchThisTurn.checked
+        const currentConstraints=webOn&&hasWebSources?webConstraints():null
+        const unchanged=editorGeneration===intent.editorGeneration
+            &&composer.text===intent.text
+            &&JSON.stringify(attachmentIds())===intent.attachmentIdsJson
+            &&JSON.stringify(references)===intent.referencesJson
+            &&JSON.stringify(originalFiles)===intent.originalFilesJson
+            &&(hasTurnPosture?turnPosture.id:"")===intent.posture
+            &&webOn===intent.webSearch
+            &&JSON.stringify(currentConstraints||{})===intent.webConstraintsJson
+        if(!unchanged||composer.inputMethodComposing){
+            setSubmissionError(intent.sessionId,"Message changed before sending. Press Send again.")
+            return
+        }
+        if(!draftHydrated||!App.connected||sendRequest>=0||!App.session.id||(busy&&!canSendWhileBusy)||linked||draftConflict||importingAttachments||sendUnconfirmed||!intent.text.trim()||draftRevision!==expectedRevision){
+            setSubmissionError(intent.sessionId,"Conversation state changed before sending. Review and press Send again.")
+            return
+        }
+        draftTimer.stop()
+        pendingText=intent.text;pendingSession=intent.sessionId;pendingTurn=App.session.turnId||"";pendingTime=Date.now()
+        pendingAttachments=intent.attachmentIdsJson;recordOwn(pendingText,pendingAttachments)
+        const params={id:pendingSession,text:intent.text,attachmentIds:intent.attachmentIds.slice(),webSearch:intent.webSearch,expectedDraftRevision:expectedRevision}
+        if(intent.posture)params.posture=intent.posture
+        if(intent.webSearch&&intent.webConstraints)params.webConstraints=Object.assign({},intent.webConstraints)
+        if(intent.references.length)params.references=intent.references.map(r=>Object.assign({},r))
+        if(intent.originalFiles.length){
+            const originalFiles=intent.originalFiles
+            params.originalFiles=originalFiles.map(file=>file.id)
+        }
+        pendingReferences=intent.referencesJson;pendingOriginalFiles=intent.originalFilesJson;referenceError="";setSubmissionError(pendingSession,"")
         sendRequest=App.rpc("session.send",params);jumpToLatest()
+    }
+    function send(){
+        if(!draftHydrated||!App.connected||sendRequest>=0||!App.session.id||(busy&&!canSendWhileBusy)||linked||draftConflict||importingAttachments||sendUnconfirmed||composer.inputMethodComposing||!composer.text.trim())return
+        const inflightKey=Object.keys(draftRequests).find(id=>draftRequests[id].session===draftSession)
+        if(inflightKey!==undefined){
+            const reqId=Number(inflightKey)
+            if(pendingSendIntent&&pendingSendIntent.saveRequestId===reqId&&pendingSendIntent.sessionId===App.selectedId&&pendingSendIntent.editorGeneration===editorGeneration)return
+            pendingSendIntent=captureSendIntent(reqId)
+            return
+        }
+        const intent=captureSendIntent(-1)
+        dispatchCapturedSend(intent,draftRevision)
     }
     Timer { id:draftTimer;interval:600;onTriggered:chat.saveDraft(false) }
     Timer { id:editorRestoreTimer;interval:0;onTriggered:chat.applyEditorRestore() }
@@ -1108,10 +1224,15 @@ Item {
         function onResult(id,value){
             const pending=chat.draftRequests[id];if(!pending)return
             const requests=Object.assign({},chat.draftRequests);delete requests[id];chat.draftRequests=requests
-            if(pending.session!==chat.draftSession)return
+            if(pending.session!==chat.draftSession){
+                if(chat.pendingSendIntent&&chat.pendingSendIntent.saveRequestId===id)chat.pendingSendIntent=null
+                return
+            }
+            const matchingIntent=chat.pendingSendIntent&&chat.pendingSendIntent.saveRequestId===id?chat.pendingSendIntent:null
             // A view-only save never blocks the draft; the newer draft arrives with the next state.
             // A lost connection is not a conflict: the text stays dirty and is saved after reconnecting.
             if(value?.error){
+                if(matchingIntent)chat.cancelPendingSend("Draft save failed before sending. Review your message and press Send again.")
                 // A stale revision after a lost reply: the broker's text is this composer's own save.
                 if(value.code==="REVISION_CONFLICT"&&chat.ownsBrokerDraft()){chat.adoptBrokerDraft();return}
                 if(value.code!=="CONNECTION_LOST"&&!pending.viewOnly){chat.draftConflict=true;draftTimer.stop()}
@@ -1119,8 +1240,16 @@ Item {
             }
             chat.draftRevision=value.draftRevision||"0";chat.draftBaseline=pending.text;chat.attachmentBaseline=pending.attachments
             chat.viewBaseline=pending.view;chat.remoteView=chat.viewKey(value.view)
-            if(pending.deferred)return
-            if(chat.sendAfterSave){chat.sendAfterSave=false;Qt.callLater(()=>chat.send())}
+            if(pending.deferred){
+                if(matchingIntent)chat.pendingSendIntent=null
+                return
+            }
+            if(matchingIntent){
+                // Consume once before scheduling dispatch so no later save can revive this intent.
+                chat.pendingSendIntent=null
+                const ackRevision=chat.draftRevision
+                Qt.callLater(()=>chat.dispatchCapturedSend(matchingIntent,ackRevision))
+            }
             else if(chat.saveQueued){chat.saveQueued=false;chat.saveDraft(false)}
             else if(chat.draftDirty())draftTimer.restart()
         }

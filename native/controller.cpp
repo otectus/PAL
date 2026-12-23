@@ -163,14 +163,20 @@ Controller::Controller(QString root,bool overlay,QObject *parent):QObject(parent
         if(!trustedBroker(m_socket.socketDescriptor(),::getuid())){
             m_socket.abort();notify("PAL refused a broker socket owned by another user.");m_retry.start(1500);return;
         }
+        ++m_connectionGeneration;
         m_disconnected.invalidate();
         m_responsive=true;m_pingRequest=-1;m_lastInbound.start();m_liveness.start();
-        // resync: when this host falls far behind, the broker drops held message copies and says so.
-        rpc("subscribe",{{"role",m_overlay?"overlay":"ui"},{"resync",true}});emit stateChanged();
+        m_stateAuthoritative=false;m_stateRecoveryFailed=false;m_hydrationRetries=0;m_needsSubscribe=true;
+        abandonCandidate();
+        sendSubscribe();emit stateChanged();
     });
     connect(&m_socket,&QLocalSocket::disconnected,this,[this]{
         // Every request in flight ends exactly once; none is replayed, since its
         // outcome is unknown. Framing restarts with the next connection.
+        ++m_connectionGeneration;
+        for(auto &pending:m_pendingRealtimeStarts)pending.invalidated=true;
+        stopRealtimeAudioInternal(false,false,QStringLiteral("disconnected"));
+        abandonCandidate();m_subscribeRequest=-1;m_stateReloadRequest=-1;m_needsSubscribe=false;
         m_buffer.clear();m_liveness.stop();m_pingRequest=-1;m_responsive=true;failPendingRequests("Connection lost; the operation outcome was not confirmed.");
         if(!m_disconnected.isValid())m_disconnected.start();
         stopRoaming(false);refreshMotion();emit stateChanged();m_retry.start(1500);
@@ -204,15 +210,21 @@ Controller::Controller(QString root,bool overlay,QObject *parent):QObject(parent
     connect(&m_overlayRestartTimer,&QTimer::timeout,this,[this]{launchOverlay(false);});
     m_realtimeDrain.setSingleShot(true);
     connect(&m_realtimeDrain,&QTimer::timeout,this,&Controller::scheduleRealtimePlaybackComplete);
+    m_realtimeStartTimer.setSingleShot(true);
+    connect(&m_realtimeStartTimer,&QTimer::timeout,this,[this]{
+        if(!m_realtimeSession.isEmpty()&&!m_realtimeAudioReadyEmitted)
+            failRealtimeAudio(m_realtimeGeneration,QStringLiteral("PAL could not start realtime audio in time."));
+    });
     m_roamTimer.setInterval(200);
     connect(&m_roamTimer,&QTimer::timeout,this,&Controller::roam);
     connect(qApp,&QGuiApplication::screenRemoved,this,[this]{stopRoaming(false);m_screen=nullptr;m_placedPosition.clear();syncPet();refreshMotion();});
     connect(qApp,&QGuiApplication::screenAdded,this,[this]{m_placedPosition.clear();syncPet();});
 }
 Controller::~Controller(){
-    m_retry.stop();m_roamTimer.stop();m_motionTimer.stop();m_idleTimer.stop();m_toastTimer.stop();m_successTimer.stop();m_liveness.stop();
+    m_retry.stop();m_roamTimer.stop();m_motionTimer.stop();m_idleTimer.stop();m_toastTimer.stop();m_successTimer.stop();m_liveness.stop();m_realtimeStartTimer.stop();
+    cancelBrokerLaunch(true);
     QObject::disconnect(&m_socket,nullptr,this,nullptr);
-    stopRealtimeAudio(false);stopOverlay();
+    stopRealtimeAudioInternal(false,true);stopOverlay();
     if(m_panel)QObject::disconnect(m_panel,nullptr,this,nullptr);
     if (m_tray) {
         auto *menu = m_tray->contextMenu();
@@ -267,22 +279,80 @@ bool Controller::managedBroker()const{
     return installed&&qEnvironmentVariable("PAL_STATE_DIR").isEmpty()&&qEnvironmentVariable("PAL_RUNTIME_DIR").isEmpty()
         &&qEnvironmentVariable("CERE_STATE_DIR").isEmpty()&&qEnvironmentVariable("CERE_RUNTIME_DIR").isEmpty();
 }
+void Controller::launchBrokerDirect(){
+    QProcess broker;broker.setProgram(QStandardPaths::findExecutable("node"));broker.setArguments({m_root+"/broker/main.ts"});broker.setStandardOutputFile(QProcess::nullDevice());broker.setStandardErrorFile(QProcess::nullDevice());broker.startDetached();
+}
+void Controller::cancelBrokerLaunch(bool synchronous){
+    ++m_brokerLaunchGeneration;
+    m_brokerLaunchTimer.stop();
+    QObject::disconnect(&m_brokerLaunchTimer,nullptr,this,nullptr);
+    if(auto *proc=m_brokerLaunchProcess.data()){
+        m_brokerLaunchProcess=nullptr;
+        retireRealtimeProcess(proc,synchronous);
+    }
+}
+void Controller::startBrokerServiceStep(quint64 generation,bool afterImport){
+    if(generation!=m_brokerLaunchGeneration)return;
+    const QString systemctl=QStandardPaths::findExecutable("systemctl");
+    if(systemctl.isEmpty()){launchBrokerDirect();return;}
+    auto *service=new QProcess(this);
+    m_brokerLaunchProcess=service;
+    m_brokerLaunchTimer.setSingleShot(true);
+    QObject::disconnect(&m_brokerLaunchTimer,nullptr,this,nullptr);
+    auto finishStep=[this,service,generation](bool managedOk){
+        if(generation!=m_brokerLaunchGeneration||m_brokerLaunchProcess.data()!=service)return;
+        m_brokerLaunchTimer.stop();
+        m_brokerLaunchProcess=nullptr;
+        retireRealtimeProcess(service,false);
+        if(managedOk){m_brokerLaunchManagedConfirmed=true;return;}
+        if(!m_brokerLaunchManagedConfirmed)launchBrokerDirect();
+    };
+    connect(service,qOverload<int,QProcess::ExitStatus>(&QProcess::finished),this,[finishStep](int code,QProcess::ExitStatus status){
+        finishStep(status==QProcess::NormalExit&&code==0);
+    });
+    connect(service,&QProcess::errorOccurred,this,[finishStep](QProcess::ProcessError error){
+        if(error==QProcess::FailedToStart)finishStep(false);
+    });
+    connect(&m_brokerLaunchTimer,&QTimer::timeout,this,[finishStep]{finishStep(false);});
+    m_brokerLaunchTimer.start(3000);
+    Q_UNUSED(afterImport);
+    service->start(systemctl,{"--user","start","--no-block","pal-broker.service"});
+}
 // Broker is independent of the UI. Development launches use the same entry point as the service;
 // a second broker for the same runtime waits for the first one's lock and leaves it running.
 void Controller::launchBroker(bool initial){
-    m_lastLaunch.start();
-    if(managedBroker()){
-        if(initial){
-            QProcess environment;environment.start("systemctl",{"--user","import-environment","WAYLAND_DISPLAY","DISPLAY","HYPRLAND_INSTANCE_SIGNATURE"});environment.waitForFinished(2000);
-            // Queue the start without waiting for it: at login the unit waits for the memory service, and the
-            // socket retry connects once the broker listens. Only a start the service manager refuses falls
-            // through to a direct launch, whose broker would otherwise hold the runtime lock with this
-            // process's environment instead of the unit's (no ~/.local/bin, no memory credentials).
-            QProcess service;service.start("systemctl",{"--user","start","--no-block","pal-broker.service"});
-            if(service.waitForFinished(3000)&&service.exitStatus()==QProcess::NormalExit&&service.exitCode()==0)return;
-        }else if(QProcess::startDetached("systemctl",{"--user","start","--no-block","pal-broker.service"}))return;
+    // Avoid a second concurrent launch from the broker retry timer while an earlier attempt is still running.
+    if(!initial&&m_brokerLaunchProcess&&m_brokerLaunchProcess->state()!=QProcess::NotRunning)return;
+    // Never fall back to a direct launch after managed systemd startup already succeeded unless overridden.
+    if(!initial&&m_brokerLaunchManagedConfirmed&&managedBroker()){
+        m_lastLaunch.start();
+        cancelBrokerLaunch(false);
+        startBrokerServiceStep(m_brokerLaunchGeneration,false);
+        return;
     }
-    QProcess broker;broker.setProgram(QStandardPaths::findExecutable("node"));broker.setArguments({m_root+"/broker/main.ts"});broker.setStandardOutputFile(QProcess::nullDevice());broker.setStandardErrorFile(QProcess::nullDevice());broker.startDetached();
+    m_lastLaunch.start();
+    cancelBrokerLaunch(false);
+    const quint64 generation=m_brokerLaunchGeneration;
+    if(!managedBroker()){launchBrokerDirect();return;}
+    if(!initial){startBrokerServiceStep(generation,false);return;}
+    const QString systemctl=QStandardPaths::findExecutable("systemctl");
+    if(systemctl.isEmpty()){launchBrokerDirect();return;}
+    auto *envProc=new QProcess(this);
+    m_brokerLaunchProcess=envProc;
+    m_brokerLaunchTimer.setSingleShot(true);
+    QObject::disconnect(&m_brokerLaunchTimer,nullptr,this,nullptr);
+    auto proceed=[this,envProc,generation]{
+        if(generation!=m_brokerLaunchGeneration||m_brokerLaunchProcess.data()!=envProc)return;
+        m_brokerLaunchTimer.stop();
+        m_brokerLaunchProcess=nullptr;
+        retireRealtimeProcess(envProc,false);
+        startBrokerServiceStep(generation,true);
+    };
+    connect(envProc,qOverload<int,QProcess::ExitStatus>(&QProcess::finished),this,[proceed](int,QProcess::ExitStatus){proceed();});
+    connect(envProc,&QProcess::errorOccurred,this,[proceed](QProcess::ProcessError error){if(error==QProcess::FailedToStart)proceed();});
+    connect(&m_brokerLaunchTimer,&QTimer::timeout,this,proceed);
+    m_brokerLaunchTimer.start(2000);
+    envProc->start(systemctl,{"--user","import-environment","WAYLAND_DISPLAY","DISPLAY","HYPRLAND_INSTANCE_SIGNATURE"});
 }
 static QIcon companionTrayIcon() {
     const QImage face(QStringLiteral(":/pal/brand/pal_face_icon.png"));
@@ -403,6 +473,11 @@ void Controller::checkLiveness(){
     if(!expired.isEmpty())endRequests(expired,"PAL did not confirm this in time. It may still complete; nothing will be resent.","deadline");
     if(m_responsive&&m_lastInbound.elapsed()>=m_unresponsiveMs){
         m_responsive=false;
+        ++m_connectionGeneration;
+        for(auto &pending:m_pendingRealtimeStarts)pending.invalidated=true;
+        stopRealtimeAudioInternal(false,false,QStringLiteral("unresponsive"));
+        abandonCandidate();
+        m_needsSubscribe=true;
         QList<int> pending=m_requests.keys();pending.removeAll(m_pingRequest);
         endRequests(pending,"PAL's session broker stopped responding before confirming this. It may still complete; nothing will be resent.","unresponsive");
         stopRoaming(false);refreshMotion();emit stateChanged();
@@ -419,6 +494,14 @@ void Controller::endRequests(const QList<int> &ids,const QString &message,const 
         if(!m_requests.remove(id))continue;
         if(id==m_messagesRequest){m_messagesRequest=-1;m_liveMessages.clear();}
         if(id==m_olderRequest)m_olderRequest=-1;
+        if(id==m_subscribeRequest){m_subscribeRequest=-1;m_needsSubscribe=true;}
+        if(id==m_stateReloadRequest)m_stateReloadRequest=-1;
+        if(m_candidate.active&&m_candidate.fieldRequests.contains(id)){
+            const bool wasInitial=m_candidate.initialSubscribe;
+            abandonCandidate();
+            if(wasInitial)m_needsSubscribe=true;
+        }
+        m_pendingRealtimeStarts.remove(id);
         m_copies.remove(id);retainDeferredDraft(id);
         // An offline draft whose save went unconfirmed stays held, to be saved again or handed back.
         m_offlineFlushes.remove(id);
@@ -429,7 +512,9 @@ void Controller::endRequests(const QList<int> &ids,const QString &message,const 
 void Controller::failPendingRequests(const QString &message){
     const auto pending=std::exchange(m_requests,{});
     // Offline flushes in flight ended with the connection; their conversations may flush again.
-    m_messagesRequest=-1;m_olderRequest=-1;m_copies.clear();m_liveMessages.clear();m_offlineFlushes.clear();
+    m_messagesRequest=-1;m_olderRequest=-1;m_subscribeRequest=-1;m_stateReloadRequest=-1;
+    m_pendingRealtimeStarts.clear();abandonCandidate();
+    m_copies.clear();m_liveMessages.clear();m_offlineFlushes.clear();
     if(m_stopAndQuit)failQuitStop("PAL could not confirm that every session stopped. PAL is still open so you can retry or keep watching them.");
     for(const int id:m_deferredDrafts.keys())retainDeferredDraft(id);
     for(auto it=pending.cbegin();it!=pending.cend();++it)emit result(it.key(),QVariantMap{{"error",message},{"code","CONNECTION_LOST"}});
@@ -448,8 +533,12 @@ void Controller::copyMessage(const QString &messageId){
     copySessionMessage(m_selected,messageId);
 }
 void Controller::copySessionMessage(const QString &sessionId,const QString &messageId,bool hideCitations){
+    if(sessionId.isEmpty()||messageId.isEmpty()||!connected())return;
+    const quint64 gen=++m_copyGeneration;
     const int id=rpc("session.messageText",{{"id",sessionId},{"messageId",messageId},{"offset",0}});
-    if(id>=0)m_copies[id]={{"messageId",messageId},{"sessionId",sessionId},{"text",QString()},{"hideCitations",hideCitations}};
+    if(id>=0){
+        m_copies.insert(id,CopyState{gen,m_connectionGeneration,sessionId,messageId,{},false,0,-1,hideCitations,{}});
+    }
 }
 QString Controller::displayText(const QString &text,bool showCitations) const{return showCitations?text:stripMemoryCitations(text);}
 void Controller::openCompletion(const QString &completionId){
@@ -490,12 +579,240 @@ int Controller::rpc(const QString &method,const QVariantMap &params){
     const int id=++m_sequence;m_requests[id]={method,m_clock.elapsed()};
     m_socket.write(QJsonDocument(QJsonObject{{"id",id},{"method",method},{"params",QJsonObject::fromVariantMap(withoutUndefined(params).toMap())}}).toJson(QJsonDocument::Compact)+'\n');return id;
 }
+static QString normalizeDecimalRevision(const QVariant &value){
+    QString digits;
+    if(value.typeId()==QMetaType::QString){
+        digits=value.toString().trimmed();
+    }else if(value.canConvert<qlonglong>()){
+        digits=QString::number(value.toLongLong());
+    }else{
+        return {};
+    }
+    if(digits.isEmpty())return {};
+    for(const QChar ch:digits)if(!ch.isDigit())return {};
+    int first=0;
+    while(first+1<digits.size()&&digits.at(first)==QLatin1Char('0'))++first;
+    return digits.mid(first);
+}
+static int compareDecimalRevision(const QVariant &a,const QVariant &b){
+    const QString da=normalizeDecimalRevision(a),db=normalizeDecimalRevision(b);
+    if(da.isEmpty()||db.isEmpty())return 0;
+    if(da.size()!=db.size())return da.size()<db.size()?-1:1;
+    return da.compare(db);
+}
+static bool strictInt(const QVariant &value,int *out){
+    if(!value.isValid()||value.isNull()||value.typeId()==QMetaType::Bool)return false;
+    if(value.typeId()==QMetaType::Double){
+        const double d=value.toDouble();
+        if(!std::isfinite(d)||std::floor(d)!=d||d<0||d>double(INT_MAX))return false;
+        *out=int(d);return true;
+    }
+    bool ok=false;const qlonglong n=value.toLongLong(&ok);
+    if(!ok||n<0||n>INT_MAX)return false;
+    *out=int(n);return true;
+}
+
+void Controller::abandonCandidate(){
+    m_candidate={};
+}
+void Controller::sendSubscribe(){
+    if(!connected())return;
+    abandonCandidate();
+    m_stateReloadRequest=-1;
+    m_stateRecoveryFailed=false;
+    m_subscribeRequest=rpc("subscribe",{{"role",m_overlay?"overlay":"ui"},{"resync",true}});
+}
+void Controller::retryStateSync(){
+    if(!connected()){connectBroker();return;}
+    m_hydrationRetries=0;
+    m_stateRecoveryFailed=false;
+    sendSubscribe();
+    emit stateChanged();
+}
+void Controller::stageSnapshot(const QVariantMap &raw,bool fromSubscribe){
+    const bool hasRev=raw.contains("revision")&&!normalizeDecimalRevision(raw.value("revision")).isEmpty();
+    if(!fromSubscribe&&hasRev&&m_state.contains("revision")&&!normalizeDecimalRevision(m_state.value("revision")).isEmpty()){
+        if(compareDecimalRevision(raw.value("revision"),m_state.value("revision"))<=0)return;
+    }
+    if(m_candidate.active&&m_candidate.connectionGeneration==m_connectionGeneration&&hasRev&&m_candidate.revision.isValid()&&!normalizeDecimalRevision(m_candidate.revision).isEmpty()){
+        const int cmp=compareDecimalRevision(raw.value("revision"),m_candidate.revision);
+        if(cmp<0)return;
+        if(cmp==0&&!fromSubscribe)return;
+    }
+    if(raw.isEmpty()||(!raw.contains("sessions")&&!raw.contains("hydration")&&!raw.contains("revision"))){
+        const bool wasInitial=fromSubscribe||(m_candidate.active&&m_candidate.initialSubscribe)||m_needsSubscribe;
+        abandonCandidate();
+        recoverHydration(wasInitial,QStringLiteral("Received an invalid PAL state snapshot."));
+        return;
+    }
+    const auto hydration=raw.value("hydration").toMap();
+    const auto rawFields=hydration.value("fields").toList();
+    QStringList fields;
+    QSet<QString> uniqueFields;
+    for(const auto &entry:rawFields){
+        const QString name=entry.toString();
+        if(name.isEmpty()||uniqueFields.contains(name)){
+            const bool wasInitial=fromSubscribe||(m_candidate.active&&m_candidate.initialSubscribe)||m_needsSubscribe;
+            abandonCandidate();
+            recoverHydration(wasInitial,QStringLiteral("Invalid snapshot hydration metadata."));
+            return;
+        }
+        uniqueFields.insert(name);
+        fields<<name;
+    }
+    const bool initialSub=fromSubscribe||(m_candidate.active&&m_candidate.initialSubscribe)||m_needsSubscribe;
+    if(fields.isEmpty()){
+        abandonCandidate();
+        m_hydrationRetries=0;
+        commitState(raw,initialSub);
+        return;
+    }
+    abandonCandidate();
+    m_candidate.active=true;
+    m_candidate.connectionGeneration=m_connectionGeneration;
+    m_candidate.candidateId=++m_nextCandidateId;
+    m_candidate.revision=raw.value("revision");
+    m_candidate.state=raw;
+    m_candidate.initialSubscribe=initialSub;
+    for(const QString &field:fields){
+        m_candidate.pendingFields.insert(field);
+        m_candidate.fieldBuffers.insert(field,QString());
+        m_candidate.expectedOffsets.insert(field,0);
+        const int reqId=rpc("state.field",{{"revision",m_candidate.revision},{"field",field},{"offset",0}});
+        if(reqId<0){
+            abandonCandidate();
+            recoverHydration(initialSub,QStringLiteral("Could not request deferred snapshot field."));
+            return;
+        }
+        m_candidate.fieldRequests.insert(reqId,field);
+    }
+}
+void Controller::handleStateFieldReply(int id,const QVariantMap &page,bool isError,const QString &errorCode,const QString &errorMessage){
+    if(!m_candidate.active||m_candidate.connectionGeneration!=m_connectionGeneration||!m_candidate.fieldRequests.contains(id))return;
+    const QString expectedField=m_candidate.fieldRequests.take(id);
+    const bool wasInitial=m_candidate.initialSubscribe;
+    if(isError){
+        abandonCandidate();
+        recoverHydration(wasInitial,errorCode==QStringLiteral("REVISION_CONFLICT")?QStringLiteral("Snapshot changed during hydration."):errorMessage);
+        return;
+    }
+    int version=-1,offset=-1;
+    if(!strictInt(page.value("version"),&version)||version!=1
+        ||!page.contains("revision")||page.value("revision")!=m_candidate.revision
+        ||page.value("field").toString()!=expectedField
+        ||!m_candidate.pendingFields.contains(expectedField)
+        ||!strictInt(page.value("offset"),&offset)
+        ||offset!=m_candidate.expectedOffsets.value(expectedField)
+        ||!page.contains("text")||page.value("text").typeId()!=QMetaType::QString
+        ||!page.contains("next")){
+        abandonCandidate();
+        recoverHydration(wasInitial,QStringLiteral("Invalid snapshot field page."));
+        return;
+    }
+    const QString text=page.value("text").toString();
+    const bool done=page.value("next").isNull();
+    int nextOffset=-1;
+    if(!done){
+        if(!strictInt(page.value("next"),&nextOffset)||nextOffset<=offset||nextOffset!=offset+text.size()){
+            abandonCandidate();
+            recoverHydration(wasInitial,QStringLiteral("Non-advancing snapshot field offset."));
+            return;
+        }
+    }
+    QString &buffer=m_candidate.fieldBuffers[expectedField];
+    if(buffer.size()+text.size()>64*1024*1024){
+        abandonCandidate();
+        recoverHydration(wasInitial,QStringLiteral("Snapshot field exceeded safety limit."));
+        return;
+    }
+    buffer+=text;
+    m_candidate.expectedOffsets[expectedField]=buffer.size();
+    if(!done){
+        const int nextReq=rpc("state.field",{{"revision",m_candidate.revision},{"field",expectedField},{"offset",nextOffset}});
+        if(nextReq<0){
+            abandonCandidate();
+            recoverHydration(wasInitial,QStringLiteral("Could not request next snapshot field page."));
+            return;
+        }
+        m_candidate.fieldRequests.insert(nextReq,expectedField);
+        return;
+    }
+    QJsonParseError parseError{};
+    const auto doc=QJsonDocument::fromJson(("["+buffer+"]").toUtf8(),&parseError);
+    if(parseError.error!=QJsonParseError::NoError||!doc.isArray()||doc.array().size()!=1){
+        abandonCandidate();
+        recoverHydration(wasInitial,QStringLiteral("Malformed snapshot field JSON."));
+        return;
+    }
+    m_candidate.state[expectedField]=doc.array().at(0).toVariant();
+    m_candidate.fieldBuffers.remove(expectedField);
+    m_candidate.expectedOffsets.remove(expectedField);
+    m_candidate.pendingFields.remove(expectedField);
+    if(m_candidate.pendingFields.isEmpty()){
+        auto complete=std::move(m_candidate.state);
+        complete["hydration"]=QVariantMap{{"version",1},{"fields",QVariantList{}}};
+        const bool runInit=m_candidate.initialSubscribe;
+        abandonCandidate();
+        m_hydrationRetries=0;
+        commitState(complete,runInit);
+    }
+}
+void Controller::recoverHydration(bool initialSubscribe,const QString &errorMessage){
+    if(initialSubscribe)m_needsSubscribe=true;
+    if(connected()&&m_hydrationRetries<3){
+        if(m_subscribeRequest<0&&m_stateReloadRequest<0){
+            ++m_hydrationRetries;
+            if(initialSubscribe||m_needsSubscribe)sendSubscribe();
+            else m_stateReloadRequest=rpc("state",{});
+        }
+        return;
+    }
+    if(initialSubscribe||!m_stateAuthoritative)m_stateAuthoritative=false;
+    m_stateRecoveryFailed=true;
+    emit stateChanged();
+    notify(errorMessage.isEmpty()?QStringLiteral("Could not load complete PAL state. Retry to continue."):errorMessage+QStringLiteral(" Retry to reload state."));
+}
+void Controller::commitState(const QVariantMap &state,bool runSubscribeInit){
+    m_stateRecoveryFailed=false;
+    applyState(state);
+    if(runSubscribeInit)finishSubscribeInit();
+}
+void Controller::finishSubscribeInit(){
+    m_needsSubscribe=false;
+    // A (re)subscription recovers the selected transcript, which the
+    // snapshot does not carry, without disturbing selection or drafts.
+    bool present=false;
+    for(const auto &s:m_state.value("sessions").toList())if(s.toMap().value("id").toString()==m_selected)present=true;
+    if(!present&&!m_selected.isEmpty()){
+        const auto sessions=m_state.value("sessions").toList();
+        const auto next=sessions.isEmpty()?QString():sessions.first().toMap().value("id").toString();
+        m_selected=QStringLiteral("\u0001");select(next);
+    }else reloadMessages();
+    if(m_panel){
+        rpc("ui.panel",{{"owner",m_overlay?"overlay":"ui"},{"visible",m_panel->isVisible()&&m_panel->visibility()!=QWindow::Minimized}});
+        publishAttention();
+    }
+    flushOfflineDrafts();
+    // `pal toggle` started this interface: the process that owns the compact panel opens it.
+    const auto settings=m_state.value("settings").toMap();
+    if(m_pendingToggle&&settings.value("topmost",true).toBool()==m_overlay){
+        if(settings.value("hidden").toBool())rpc("settings.update",{{"hidden",false}});
+        togglePanel();
+    }
+    m_pendingToggle=false;
+    if(!m_overlay&&!m_pendingConversationFolder.isEmpty()){
+        const auto folder=m_pendingConversationFolder;m_pendingConversationFolder.clear();
+        showNewConversation(folder);
+    }
+}
 void Controller::receive(){
     m_buffer+=m_socket.read(16*1024*1024+1-m_buffer.size());
     m_lastInbound.restart();
     if(!m_responsive&&m_socket.state()==QLocalSocket::ConnectedState){
-        // Answering again: requests ended meanwhile stay ended; the open transcript is reread.
-        m_responsive=true;emit stateChanged();refreshMotion();reloadMessages();notify("PAL's session broker is responding again.");
+        // Answering again: requests ended meanwhile stay ended; resubscribe cleanly with
+        // the original role and resync flag so missed snapshots and offline drafts recover.
+        m_responsive=true;m_hydrationRetries=0;m_stateRecoveryFailed=false;m_needsSubscribe=true;
+        emit stateChanged();refreshMotion();sendSubscribe();notify("PAL's session broker is responding again.");
     }
     int newline;
     while((newline=m_buffer.indexOf('\n'))>=0){if(newline>16*1024*1024){m_buffer.clear();m_socket.abort();return;}auto line=m_buffer.left(newline);m_buffer.remove(0,newline+1);auto object=QJsonDocument::fromJson(line).object();
@@ -505,6 +822,8 @@ void Controller::receive(){
             if(!m_requests.contains(id))continue;
             QString method=m_requests.take(id).method;
             if(id==m_pingRequest){m_pingRequest=-1;continue;}
+            if(id==m_subscribeRequest)m_subscribeRequest=-1;
+            if(id==m_stateReloadRequest)m_stateReloadRequest=-1;
             // A saved offline draft is done; a refused one stays for its conversation's composer.
             if(m_offlineFlushes.contains(id)){
                 const auto saved=m_offlineFlushes.take(id);
@@ -515,51 +834,51 @@ void Controller::receive(){
                 const auto error=object["error"].toObject();
                 if(id==m_messagesRequest)m_messagesRequest=-1;
                 if(id==m_olderRequest)m_olderRequest=-1;
+                m_pendingRealtimeStarts.remove(id);
+                if(method=="state.field"){
+                    handleStateFieldReply(id,{},true,error["code"].toString(),error["message"].toString());
+                    continue;
+                }
+                if(method=="subscribe"||method=="state"){
+                    recoverHydration(method=="subscribe"||m_needsSubscribe,error["message"].toString());
+                    continue;
+                }
+                if(method=="session.messageText"&&m_copies.contains(id)){
+                    const auto copy=m_copies.take(id);
+                    if(copy.generation==m_copyGeneration&&copy.connectionGeneration==m_connectionGeneration){
+                        notify(error["code"].toString()==QStringLiteral("REVISION_CONFLICT")
+                            ?QStringLiteral("Message changed while copying. Copy again.")
+                            :error["message"].toString());
+                    }
+                    emit result(id,QVariantMap{{"error",error["message"].toString()},{"code",error["code"].toString()}});continue;
+                }
                 m_copies.remove(id);retainDeferredDraft(id);
                 if(m_quitStopRequests.contains(id))failQuitStop("PAL could not confirm that every session stopped: "+error["message"].toString());
                 else notify(error["message"].toString());
                 emit result(id,QVariantMap{{"error",error["message"].toString()},{"code",error["code"].toString()}});continue;
             }
             auto value=object["result"].toVariant();
-            if(method=="subscribe"||method=="state"){
-                applyState(value.toMap());
-                if(method=="subscribe"){
-                    // A (re)subscription recovers the selected transcript, which the
-                    // snapshot does not carry, without disturbing selection or drafts.
-                    bool present=false;
-                    for(const auto &s:m_state.value("sessions").toList())if(s.toMap().value("id").toString()==m_selected)present=true;
-                    if(!present&&!m_selected.isEmpty()){
-                        const auto sessions=m_state.value("sessions").toList();
-                        const auto next=sessions.isEmpty()?QString():sessions.first().toMap().value("id").toString();
-                        m_selected=QStringLiteral("\u0001");select(next);
-                    }else reloadMessages();
+            if(method=="realtime.start"&&m_pendingRealtimeStarts.contains(id)){
+                const auto pending=m_pendingRealtimeStarts.take(id);
+                bool surfaceVisible=!pending.surface.isNull();
+                if(auto *item=qobject_cast<QQuickItem*>(pending.surface.data())){
+                    surfaceVisible=item->isVisible()&&(!item->window()||item->window()->isVisible());
                 }
-                if(method=="subscribe"&&m_panel){
-                    rpc("ui.panel",{{"owner",m_overlay?"overlay":"ui"},{"visible",m_panel->isVisible()&&m_panel->visibility()!=QWindow::Minimized}});
-                    publishAttention();
-                }
-                if(method=="subscribe"){
-                    flushOfflineDrafts();
-                    // `pal toggle` started this interface: the process that owns the compact panel opens it.
-                    const auto settings=m_state.value("settings").toMap();
-                    if(m_pendingToggle&&settings.value("topmost",true).toBool()==m_overlay){
-                        if(settings.value("hidden").toBool())rpc("settings.update",{{"hidden",false}});
-                        togglePanel();
-                    }
-                    m_pendingToggle=false;
-                    if(!m_overlay&&!m_pendingConversationFolder.isEmpty()){
-                        const auto folder=m_pendingConversationFolder;m_pendingConversationFolder.clear();
-                        showNewConversation(folder);
-                    }
+                const bool valid=!pending.invalidated&&pending.connectionGeneration==m_connectionGeneration
+                    &&connected()&&surfaceVisible&&pending.conversationId==m_selected;
+                if(!valid){
+                    const QString startedId=value.toMap().value("sessionId").toString();
+                    if(!startedId.isEmpty()&&pending.connectionGeneration==m_connectionGeneration&&connected())
+                        sendRealtimeStopOnce(startedId);
+                    emit result(id,QVariantMap{{"stale",true},{"sessionId",startedId}});
+                    continue;
                 }
             }
+            if(method=="subscribe"||method=="state"){
+                stageSnapshot(value.toMap(),method=="subscribe");
+            }
             if(method=="state.field"){
-                const auto page=value.toMap();const auto field=page.value("field").toString();
-                if(page.value("revision")==m_state.value("revision")&&m_hydration.contains(field)&&m_hydration[field].size()==page.value("offset").toInt()){
-                    m_hydration[field]+=page.value("text").toString();
-                    if(!page.value("next").isNull())rpc("state.field",{{"revision",page.value("revision")},{"field",field},{"offset",page.value("next")}});
-                    else{const auto json=QJsonDocument::fromJson(("["+m_hydration.take(field)+"]").toUtf8()).array();if(!json.isEmpty()){m_state[field]=json.at(0).toVariant();if(field=="settings"){applyTheme();syncPet();refreshMotion();emit avatarChanged();}emit stateChanged();}}
-                }
+                handleStateFieldReply(id,value.toMap(),false,{},{});
             }
             if(method=="session.hydrate"){
                 const auto hydrated=value.toMap().value("session").toMap();auto sessions=m_state.value("sessions").toList();
@@ -594,10 +913,52 @@ void Controller::receive(){
             }
             if(method=="session.messageText"&&m_copies.contains(id)){
                 auto copy=m_copies.take(id);const auto chunk=value.toMap();
-                copy["text"]=copy.value("text").toString()+chunk.value("text").toString();
-                // Citations are removed from the assembled text: a marker can span two chunks.
-                if(chunk.value("next").isNull()||!chunk.contains("next")||chunk.value("next").toLongLong()<=0){const auto text=copy.value("text").toString();QGuiApplication::clipboard()->setText(copy.value("hideCitations").toBool()?stripMemoryCitations(text):text);notify("Copied to clipboard");}
-                else{const int next=rpc("session.messageText",{{"id",copy.value("sessionId")},{"messageId",copy.value("messageId")},{"offset",chunk.value("next")}});if(next>=0)m_copies[next]=copy;}
+                if(copy.generation!=m_copyGeneration||copy.connectionGeneration!=m_connectionGeneration){
+                    // Obsolete copy superseded by a newer copy or reconnect: never touch clipboard.
+                }else{
+                    int off=-1,len=-1,nextOff=-1;
+                    const bool validBase=chunk.value("id").toString()==copy.messageId
+                        &&strictInt(chunk.value("offset"),&off)&&off==copy.expectedOffset
+                        &&chunk.contains("text")&&chunk.value("text").typeId()==QMetaType::QString
+                        &&strictInt(chunk.value("length"),&len)&&len>=0
+                        &&(copy.expectedLength<0||copy.expectedLength==len);
+                    const bool done=!chunk.contains("next")||chunk.value("next").isNull();
+                    const QString chunkText=chunk.value("text").toString();
+                    const bool hasRev=chunk.contains("revision")&&chunk.value("revision").typeId()==QMetaType::QString&&!chunk.value("revision").toString().isEmpty();
+                    const QString rev=hasRev?chunk.value("revision").toString():QString();
+                    bool validRev=true;
+                    if(hasRev){
+                        if(!copy.hasRevision){copy.revision=rev;copy.hasRevision=true;}
+                        else if(copy.revision!=rev)validRev=false;
+                    }else if(!done||copy.hasRevision){
+                        validRev=false;
+                    }
+                    bool validNext=false;
+                    if(done){
+                        validNext=(copy.text.size()+chunkText.size()==len);
+                    }else{
+                        validNext=strictInt(chunk.value("next"),&nextOff)&&nextOff>off&&nextOff==off+chunkText.size()&&nextOff<len;
+                    }
+                    if(!validBase||!validRev||!validNext){
+                        notify(!hasRev&&!done
+                            ?QStringLiteral("Multi-part copy cannot be verified on this older broker.")
+                            :QStringLiteral("Message changed while copying. Copy again."));
+                    }else{
+                        copy.text+=chunkText;
+                        copy.expectedLength=len;
+                        if(done){
+                            const auto text=copy.hideCitations?stripMemoryCitations(copy.text):copy.text;
+                            QGuiApplication::clipboard()->setText(text);
+                            notify("Copied to clipboard");
+                        }else{
+                            copy.expectedOffset=nextOff;
+                            QVariantMap req{{"id",copy.sessionId},{"messageId",copy.messageId},{"offset",nextOff}};
+                            if(copy.hasRevision)req["expectedRevision"]=copy.revision;
+                            const int next=rpc("session.messageText",req);
+                            if(next>=0)m_copies.insert(next,copy);
+                        }
+                    }
+                }
             }
             if(method=="session.create")select(value.toMap().value("id").toString());
             confirmQuitStop(id);
@@ -611,9 +972,7 @@ void Controller::receive(){
         }else{
             QString method=object["method"].toString();auto params=object["params"].toObject().toVariantMap();
             if(method=="state"){
-                // A snapshot whose revision this host already holds changes nothing.
-                const auto revision=params.value("revision");
-                if(!revision.isValid()||revision!=m_state.value("revision"))applyState(params);
+                stageSnapshot(params,false);
             }
             // The broker dropped message copies this host was too busy to read: reread the open transcript.
             if(method=="resync"){reloadMessages();emit terminalEvent(QVariantMap{{"kind","resync"}});}
@@ -625,14 +984,18 @@ void Controller::receive(){
                     if(type=="audio"&&m_realtimePlayback){
                         const auto audio=QByteArray::fromBase64(event.value("audio").toByteArray());
                         if(!audio.isEmpty()&&audio.size()<=64*1024){
-                            m_realtimePlayback->write(audio);
+                            if(m_realtimePlaybackStarted&&m_realtimePlayback->state()==QProcess::Running){
+                                m_realtimePlayback->write(audio);
+                            }else if(m_realtimePlaybackPending.size()+audio.size()<=64*1024){
+                                m_realtimePlaybackPending.append(audio);
+                            }
                             const qint64 now=m_clock.elapsed(),duration=(qint64(audio.size())*1000)/(qMax(1,m_realtimeOutputRate)*2);
                             m_realtimePlaybackUntil=qMax(now,m_realtimePlaybackUntil)+duration;
                         }
                     }else if(type=="turn-complete"){
                         m_realtimePlaybackCompletePending=true;scheduleRealtimePlaybackComplete();
                     }else if(type=="interrupted")interruptRealtimeAudio();
-                    else if(type=="state"&&event.value("state").toString()=="closed")stopRealtimeAudio(false);
+                    else if(type=="state"&&event.value("state").toString()=="closed")stopRealtimeAudioInternal(false,false,QStringLiteral("closed"));
                 }
                 emit realtimeEvent(params);
             }
@@ -696,11 +1059,7 @@ void Controller::applyState(const QVariantMap &state){
         }}
     }
     incoming["sessions"]=rows;m_state=incoming;
-    m_hydration.clear();
-    for(const auto &entry:state.value("hydration").toMap().value("fields").toList()){
-        const auto field=entry.toString();m_hydration[field]=QString();
-        rpc("state.field",{{"revision",state.value("revision")},{"field",field},{"offset",0}});
-    }
+    m_stateAuthoritative=true;
     auto settings=m_state.value("settings").toMap();
     settings["avatar"]=canonicalAvatar(settings.value("avatar").toString());m_state["settings"]=settings;
     applyTheme();
@@ -1431,32 +1790,134 @@ QString Controller::chooseJson(const QString &title){
     if(value.size()>2*1024*1024){notify("Choose a JSON file of 2 MB or less.");return {};}
     return QString::fromUtf8(value);
 }
-bool Controller::startRealtimePlayback(){
-    delete m_realtimePlayback;m_realtimePlayback=new QProcess(this);
+void Controller::sendRealtimeStopOnce(const QString &sessionId){
+    if(sessionId.isEmpty()||!connected()||m_stoppedRealtimeSessions.contains(sessionId))return;
+    if(m_stoppedRealtimeSessions.size()>256)m_stoppedRealtimeSessions.clear();
+    m_stoppedRealtimeSessions.insert(sessionId);
+    rpc("realtime.stop",{{"sessionId",sessionId}});
+}
+int Controller::beginRealtimeStart(QObject *surface,const QString &conversationId,const QString &surfaceId,const QVariantMap &params){
+    if(!connected()||conversationId.isEmpty()||surfaceId.isEmpty())return -1;
+    // Invalidate any prior pending start on this surface (replacement).
+    for(auto &pending:m_pendingRealtimeStarts)if(pending.surfaceId==surfaceId)pending.invalidated=true;
+    const int id=rpc("realtime.start",params);
+    if(id<0)return -1;
+    m_pendingRealtimeStarts.insert(id,{id,conversationId,surfaceId,QPointer<QObject>(surface),m_connectionGeneration,false});
+    return id;
+}
+void Controller::cancelRealtimeStart(const QString &surfaceId){
+    if(surfaceId.isEmpty())return;
+    for(auto &pending:m_pendingRealtimeStarts)if(pending.surfaceId==surfaceId)pending.invalidated=true;
+    if(!m_realtimeSession.isEmpty()&&m_realtimeSurfaceId==surfaceId)stopRealtimeAudioInternal(true,false,QStringLiteral("cancelled"));
+}
+void Controller::retireRealtimeProcess(QProcess *process,bool synchronous){
+    if(!process)return;
+    QObject::disconnect(process,nullptr,this,nullptr);
+    if(process->state()==QProcess::NotRunning){
+        if(synchronous)delete process;else process->deleteLater();
+        return;
+    }
+    if(synchronous){
+        process->kill();
+        process->waitForFinished(500);
+        delete process;
+        return;
+    }
+    connect(process,qOverload<int,QProcess::ExitStatus>(&QProcess::finished),process,&QObject::deleteLater);
+    connect(process,&QProcess::errorOccurred,process,[process](QProcess::ProcessError error){
+        if(error==QProcess::FailedToStart)process->deleteLater();
+    });
+    process->kill();
+    QTimer::singleShot(1500,process,[p=QPointer<QProcess>(process)]{if(p)p->deleteLater();});
+}
+bool Controller::startRealtimePlayback(quint64 generation){
+    const quint64 playGen=++m_realtimePlaybackGeneration;
+    m_realtimePlaybackStarted=false;
+    m_realtimePlaybackPending.clear();
+    if(m_realtimePlayback){
+        retireRealtimeProcess(m_realtimePlayback,false);
+        m_realtimePlayback=nullptr;
+    }
     QString program=QStandardPaths::findExecutable("pw-play");QStringList args;
     if(!program.isEmpty())args={"--format=s16","--rate="+QString::number(m_realtimeOutputRate),"--channels=1","-"};
     else{program=QStandardPaths::findExecutable("aplay");args={"-q","-t","raw","-f","S16_LE","-r",QString::number(m_realtimeOutputRate),"-c","1"};}
-    if(program.isEmpty()){delete m_realtimePlayback;m_realtimePlayback=nullptr;return false;}
-    m_realtimePlayback->setProcessChannelMode(QProcess::ForwardedErrorChannel);m_realtimePlayback->start(program,args,QIODevice::WriteOnly);
-    if(m_realtimePlayback->waitForStarted(2000))return true;
-    delete m_realtimePlayback;m_realtimePlayback=nullptr;return false;
-}
-bool Controller::startRealtimeAudio(const QString &sessionId,int inputRate,int outputRate){
-    if(sessionId.isEmpty()||inputRate<8000||inputRate>48000||outputRate<8000||outputRate>48000)return false;
-    stopRealtimeAudio(false);m_realtimeSession=sessionId;m_realtimeOutputRate=outputRate;m_realtimePlaybackUntil=m_clock.elapsed();
-    if(!startRealtimePlayback()){m_realtimeSession.clear();notify("PAL could not start an audio playback program (pw-play or aplay).");return false;}
-    m_realtimeCapture=new QProcess(this);QString program=QStandardPaths::findExecutable("pw-record");QStringList args;
-    if(!program.isEmpty())args={"--format=s16","--rate="+QString::number(inputRate),"--channels=1","-"};
-    else{program=QStandardPaths::findExecutable("arecord");args={"-q","-t","raw","-f","S16_LE","-r",QString::number(inputRate),"-c","1"};}
-    if(program.isEmpty()){stopRealtimeAudio(false);notify("PAL could not start an audio capture program (pw-record or arecord).");return false;}
-    m_realtimeCapture->setProcessChannelMode(QProcess::SeparateChannels);
-    connect(m_realtimeCapture,&QProcess::readyReadStandardOutput,this,[this]{
-        if(!m_realtimeCapture||m_realtimeSession.isEmpty())return;auto bytes=m_realtimeCapture->readAllStandardOutput();
-        while(!bytes.isEmpty()){const auto chunk=bytes.left(32*1024);bytes.remove(0,chunk.size());rpc("realtime.audio",{{"sessionId",m_realtimeSession},{"audio",QString::fromLatin1(chunk.toBase64())}});}
+    if(program.isEmpty())return false;
+    auto *proc=new QProcess(this);
+    m_realtimePlayback=proc;
+    proc->setProcessChannelMode(QProcess::ForwardedErrorChannel);
+    connect(proc,&QProcess::started,this,[this,proc,generation,playGen]{
+        if(generation!=m_realtimeGeneration||playGen!=m_realtimePlaybackGeneration||proc!=m_realtimePlayback||m_realtimeSession.isEmpty())return;
+        m_realtimePlaybackStarted=true;
+        if(!m_realtimePlaybackPending.isEmpty()){
+            proc->write(m_realtimePlaybackPending);
+            m_realtimePlaybackPending.clear();
+        }
+        checkRealtimeReady(generation);
     });
-    connect(m_realtimeCapture,&QProcess::errorOccurred,this,[this](QProcess::ProcessError){if(!m_realtimeSession.isEmpty())QTimer::singleShot(0,this,[this]{if(!m_realtimeSession.isEmpty()){notify("Realtime microphone capture stopped.");stopRealtimeAudio();}});});
-    m_realtimeCapture->start(program,args,QIODevice::ReadOnly);
-    if(!m_realtimeCapture->waitForStarted(2000)){stopRealtimeAudio(false);notify("PAL could not open the microphone for realtime voice.");return false;}
+    connect(proc,&QProcess::errorOccurred,this,[this,proc,generation,playGen](QProcess::ProcessError error){
+        if(generation!=m_realtimeGeneration||playGen!=m_realtimePlaybackGeneration||proc!=m_realtimePlayback||m_realtimeSession.isEmpty())return;
+        const QString msg=error==QProcess::FailedToStart?QStringLiteral("PAL could not start an audio playback program (pw-play or aplay)."):QStringLiteral("Realtime audio playback stopped.");
+        failRealtimeAudio(generation,msg);
+    });
+    connect(proc,qOverload<int,QProcess::ExitStatus>(&QProcess::finished),this,[this,proc,generation,playGen](int,QProcess::ExitStatus){
+        if(generation!=m_realtimeGeneration||playGen!=m_realtimePlaybackGeneration||proc!=m_realtimePlayback||m_realtimeSession.isEmpty())return;
+        failRealtimeAudio(generation,QStringLiteral("Realtime audio playback exited unexpectedly."));
+    });
+    proc->start(program,args,QIODevice::ReadWrite);
+    return true;
+}
+void Controller::checkRealtimeReady(quint64 generation){
+    if(generation!=m_realtimeGeneration||m_realtimeSession.isEmpty()||m_realtimeAudioReadyEmitted)return;
+    if(!m_realtimePlaybackStarted||!m_realtimeCaptureStarted)return;
+    m_realtimeStartTimer.stop();
+    m_realtimeAudioReadyEmitted=true;
+    emit realtimeAudioReady(m_realtimeSession);
+}
+void Controller::failRealtimeAudio(quint64 generation,const QString &message){
+    if(generation!=m_realtimeGeneration||m_realtimeSession.isEmpty())return;
+    notify(message);
+    stopRealtimeAudioInternal(connected(),false,message);
+}
+bool Controller::startRealtimeAudio(const QString &sessionId,int inputRate,int outputRate,const QString &surfaceId){
+    if(sessionId.isEmpty()||!connected()||inputRate<8000||inputRate>48000||outputRate<8000||outputRate>48000)return false;
+    QString capProgram=QStandardPaths::findExecutable("pw-record");QStringList capArgs;
+    if(!capProgram.isEmpty())capArgs={"--format=s16","--rate="+QString::number(inputRate),"--channels=1","-"};
+    else{capProgram=QStandardPaths::findExecutable("arecord");capArgs={"-q","-t","raw","-f","S16_LE","-r",QString::number(inputRate),"-c","1"};}
+    if(capProgram.isEmpty()){notify("PAL could not start an audio capture program (pw-record or arecord).");return false;}
+    stopRealtimeAudioInternal(false,false);
+    const quint64 gen=++m_realtimeGeneration;
+    m_realtimeSession=sessionId;m_realtimeSurfaceId=surfaceId;m_realtimeOutputRate=outputRate;m_realtimePlaybackUntil=m_clock.elapsed();
+    m_realtimePlaybackStarted=false;m_realtimeCaptureStarted=false;m_realtimeAudioReadyEmitted=false;
+    if(!startRealtimePlayback(gen)){m_realtimeSession.clear();m_realtimeSurfaceId.clear();notify("PAL could not start an audio playback program (pw-play or aplay).");return false;}
+    auto *cap=new QProcess(this);
+    m_realtimeCapture=cap;
+    cap->setProcessChannelMode(QProcess::SeparateChannels);
+    connect(cap,&QProcess::started,this,[this,cap,gen]{
+        if(gen!=m_realtimeGeneration||cap!=m_realtimeCapture||m_realtimeSession.isEmpty())return;
+        m_realtimeCaptureStarted=true;
+        checkRealtimeReady(gen);
+    });
+    connect(cap,&QProcess::readyReadStandardOutput,this,[this,cap,gen]{
+        if(gen!=m_realtimeGeneration||cap!=m_realtimeCapture||m_realtimeSession.isEmpty())return;
+        if(!connected()){stopRealtimeAudioInternal(false,false,QStringLiteral("disconnected"));return;}
+        auto bytes=cap->readAllStandardOutput();
+        while(!bytes.isEmpty()){
+            if(gen!=m_realtimeGeneration||m_realtimeSession.isEmpty()||!connected())return;
+            const auto chunk=bytes.left(32*1024);bytes.remove(0,chunk.size());
+            rpc("realtime.audio",{{"sessionId",m_realtimeSession},{"audio",QString::fromLatin1(chunk.toBase64())}});
+        }
+    });
+    connect(cap,&QProcess::errorOccurred,this,[this,cap,gen](QProcess::ProcessError error){
+        if(gen!=m_realtimeGeneration||cap!=m_realtimeCapture||m_realtimeSession.isEmpty())return;
+        const QString msg=error==QProcess::FailedToStart?QStringLiteral("PAL could not open the microphone for realtime voice."):QStringLiteral("Realtime microphone capture stopped.");
+        failRealtimeAudio(gen,msg);
+    });
+    connect(cap,qOverload<int,QProcess::ExitStatus>(&QProcess::finished),this,[this,cap,gen](int,QProcess::ExitStatus){
+        if(gen!=m_realtimeGeneration||cap!=m_realtimeCapture||m_realtimeSession.isEmpty())return;
+        failRealtimeAudio(gen,QStringLiteral("Realtime microphone capture stopped."));
+    });
+    m_realtimeStartTimer.start(2000);
+    cap->start(capProgram,capArgs,QIODevice::ReadOnly);
     return true;
 }
 void Controller::scheduleRealtimePlaybackComplete(){
@@ -1467,13 +1928,27 @@ void Controller::scheduleRealtimePlaybackComplete(){
 }
 void Controller::interruptRealtimeAudio(){
     m_realtimeDrain.stop();m_realtimePlaybackCompletePending=false;m_realtimePlaybackUntil=m_clock.elapsed();
-    if(m_realtimePlayback){m_realtimePlayback->kill();m_realtimePlayback->waitForFinished(500);startRealtimePlayback();}
+    if(m_realtimeSession.isEmpty())return;
+    if(!startRealtimePlayback(m_realtimeGeneration))failRealtimeAudio(m_realtimeGeneration,QStringLiteral("PAL could not restart realtime audio playback."));
 }
 void Controller::stopRealtimeAudio(bool notifyBroker){
-    const auto id=m_realtimeSession;m_realtimeSession.clear();m_realtimeDrain.stop();m_realtimePlaybackCompletePending=false;
-    if(m_realtimeCapture){m_realtimeCapture->kill();m_realtimeCapture->waitForFinished(500);delete m_realtimeCapture;m_realtimeCapture=nullptr;}
-    if(m_realtimePlayback){m_realtimePlayback->kill();m_realtimePlayback->waitForFinished(500);delete m_realtimePlayback;m_realtimePlayback=nullptr;}
-    if(notifyBroker&&!id.isEmpty())rpc("realtime.stop",{{"sessionId",id}});
+    stopRealtimeAudioInternal(notifyBroker,false);
+}
+void Controller::stopRealtimeAudioInternal(bool notifyBroker,bool synchronous,const QString &reason){
+    const auto id=m_realtimeSession;
+    ++m_realtimeGeneration;
+    ++m_realtimePlaybackGeneration;
+    m_realtimeSession.clear();m_realtimeSurfaceId.clear();
+    m_realtimeStartTimer.stop();m_realtimeDrain.stop();
+    m_realtimePlaybackCompletePending=false;
+    m_realtimePlaybackStarted=false;m_realtimeCaptureStarted=false;m_realtimeAudioReadyEmitted=false;
+    m_realtimePlaybackPending.clear();
+    auto *capture=std::exchange(m_realtimeCapture,nullptr);
+    auto *playback=std::exchange(m_realtimePlayback,nullptr);
+    retireRealtimeProcess(capture,synchronous);
+    retireRealtimeProcess(playback,synchronous);
+    if(!id.isEmpty())emit realtimeAudioStopped(id,reason);
+    if(notifyBroker&&!id.isEmpty())sendRealtimeStopOnce(id);
 }
 QString Controller::saveTextAs(const QString &suggestedName,const QString &text){
     // The dialog confirms overwriting; QSaveFile replaces the file only once the whole text is written.
@@ -1490,7 +1965,7 @@ void Controller::confirmQuitStop(int request){
     settleQuitStops();
 }
 void Controller::settleQuitStops(){
-    if(!m_stopAndQuit)return;
+    if(!m_stopAndQuit||!m_stateAuthoritative)return;
     if(!m_quitStopRequests.isEmpty())return;
     static const QSet<QString> active{QStringLiteral("starting"),QStringLiteral("working"),QStringLiteral("waiting"),QStringLiteral("stopping")};
     for(auto it=m_quitStopSessions.begin();it!=m_quitStopSessions.end();){
@@ -1515,6 +1990,7 @@ void Controller::quit(bool stopTasks){
     if(!stopTasks){QCoreApplication::quit();return;}
     if(m_stopAndQuit)return;
     if(!connected()){notify("PAL could not confirm that every session stopped while reconnecting. PAL is still open so you can retry.");return;}
+    if(!m_stateAuthoritative){notify("PAL is still loading current session state. Retry once state is ready.");return;}
     static const QSet<QString> active{QStringLiteral("starting"),QStringLiteral("working"),QStringLiteral("waiting"),QStringLiteral("stopping")};
     QStringList activeSessions;
     for(const auto &entry:m_state.value("sessions").toList()){

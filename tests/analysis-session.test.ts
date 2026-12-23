@@ -8,8 +8,11 @@ import { kernelLimits } from '../broker/execution/kernels.ts';
 import { call, skipWithoutHelper, until, workbenchFixture } from './fixtures/workbench.ts';
 
 const boundary = await isolation(), runtime = await pythonRuntime();
-const skip = skipWithoutHelper || (!boundary.available || runtime.python === 'unavailable' ? 'needs Bubblewrap and Python' : false);
+const requireIsolation = process.env.PAL_REQUIRE_ISOLATION === '1';
+const skipReason = skipWithoutHelper || (!boundary.available || runtime.python === 'unavailable' ? 'needs Bubblewrap and Python' : false);
+const skip = requireIsolation ? false : skipReason;
 async function lab(t: any, steps?: any) {
+  if (requireIsolation && skipReason) assert.fail(`Required analysis isolation unavailable: ${skipReason}`);
   const f = await workbenchFixture(t, steps, { contextWindow: 32768 }), { session } = await f.session({ write: false }, { model: 'text-tools:latest', capabilities: { files: true, analysis: true } });
   await f.core.updateSettings({ workbench: { codeLab: { enabled: true } } });
   const rpc = (method: string, p: any = {}) => f.core.rpc('codelab.' + method, { sessionId: session.id, ...p });

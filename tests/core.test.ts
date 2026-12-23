@@ -575,3 +575,47 @@ test('AUD-003 incomplete deletion remains fenced and retry finishes owned cleanu
   await assert.rejects(core.send({id:session.id,text:'unsafe retry'}),/deleted/);
   await core.deleteSession({id:session.id,confirmed:true});assert.equal(attempts,2);assert.throws(()=>core.store.session(session.id));
 });
+
+test('PAL-009 snapshot defers sessions, approvals and settings together without splitting surrogate pairs and rejects invalid offsets', async t => {
+  const { core, session } = await setup(t);
+  const emojiPad = '😀'.repeat(1_700_000); // ~6.8 MB UTF-8
+  for (let i = 0; i < 8; i++) {
+    core.store.saveSession({ ...session, id: `big-sess-${i}`, title: `Big ${i} ` + 'a'.repeat(900_000), updated: i + 1 });
+  }
+  const approvalPromise = core.approval(session.id, { kind: 'question', title: 'Keep answers', detail: emojiPad, choices: ['allow', 'deny'] });
+  const originalSettings = core.settings;
+  core.settings = { ...originalSettings, personality: 'x'.repeat(6_500_000) } as any;
+  core.capabilities = { pad: { description: 'y'.repeat(6_100_000) } };
+  const snapshot = core.snapshot();
+  assert.ok(Buffer.byteLength(JSON.stringify({ id: 1, result: snapshot })) < 16 * 1024 * 1024);
+  for (const field of ['sessions', 'approvals', 'settings']) {
+    assert.ok(snapshot.hydration.fields.includes(field), `${field} should be deferred when over 12 MiB`);
+    assert.equal((snapshot as any)[field], undefined);
+    let offset = 0, raw = '';
+    for (;;) {
+      const page = await core.rpc('state.field', { revision: snapshot.revision, field, offset });
+      assert.equal(page.version, 1);
+      assert.equal(page.revision, snapshot.revision);
+      assert.equal(page.field, field);
+      assert.equal(page.offset, offset);
+      // Never split a surrogate pair at chunk boundaries.
+      if (page.next !== null) assert.equal(/[\uD800-\uDBFF]$/.test(page.text), false);
+      raw += page.text;
+      if (page.next === null) break;
+      assert.ok(page.next > offset);
+      offset = page.next;
+    }
+    const parsed = JSON.parse(raw);
+    if (field === 'sessions') assert.ok(parsed.some((s: any) => s.id === 'big-sess-7'));
+    if (field === 'approvals') assert.equal(parsed[0].detail, emojiPad);
+    if (field === 'settings') assert.equal(parsed.personality.length, 6_500_000);
+  }
+  await assert.rejects(core.rpc('state.field', { revision: snapshot.revision, field: 'approvals', offset: -1 }), /Invalid snapshot field page/);
+  await assert.rejects(core.rpc('state.field', { revision: snapshot.revision, field: 'unknown', offset: 0 }), /Invalid snapshot field page/);
+  core.settings = originalSettings;
+  core.capabilities = {};
+  core.changed();
+  await assert.rejects(core.rpc('state.field', { revision: snapshot.revision, field: 'approvals', offset: 0 }), /Snapshot changed/);
+  for (const a of core.approvals.values()) core.answer({ id: a.value.id, choice: 'deny' });
+  await approvalPromise;
+});

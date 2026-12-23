@@ -81,6 +81,123 @@ data class TerminalLease(val leaseId: String, val epoch: Int, val controllerRevi
     }
 }
 
+/** Exact identity of one terminal control lease on one attachment generation. */
+data class TerminalLeaseIdentity(
+    val terminalId: String,
+    val leaseId: String,
+    val epoch: Int,
+    val deviceId: String,
+    val attachGeneration: Long,
+    val leaseGeneration: Long,
+)
+
+/** An ordered, lease-bound batch ready for wire dispatch. */
+data class TerminalInputBatch(
+    val owner: TerminalLeaseIdentity,
+    val sequence: Long,
+    val events: List<JsonObject>,
+)
+
+/**
+ * Owns queued key events, sequence numbering and drain ownership for at most one active
+ * [TerminalLeaseIdentity]. Replacing or clearing the lease immediately retires any in-flight
+ * drain coroutine so late acknowledgements or status replies cannot mutate a new lease.
+ */
+class TerminalInputController(private val maxBatchSize: Int = 64) {
+    private var generation = 0L
+    var active: TerminalLeaseIdentity? = null
+        private set
+    var lastSequence: Long = 0L
+        private set
+    private val pending = ArrayDeque<JsonObject>()
+    private var drainingGeneration: Long? = null
+
+    val isDraining: Boolean get() = active != null && drainingGeneration == active?.leaseGeneration
+    val pendingSize: Int get() = pending.size
+
+    fun bind(terminalId: String, lease: TerminalLease?, deviceId: String?, attachGeneration: Long): TerminalLeaseIdentity? {
+        pending.clear()
+        drainingGeneration = null
+        if (lease == null || terminalId.isEmpty() || deviceId.isNullOrEmpty()) {
+            active = null
+            lastSequence = 0L
+            return null
+        }
+        val next = TerminalLeaseIdentity(
+            terminalId = terminalId,
+            leaseId = lease.leaseId,
+            epoch = lease.epoch,
+            deviceId = deviceId,
+            attachGeneration = attachGeneration,
+            leaseGeneration = ++generation,
+        )
+        active = next
+        lastSequence = lease.lastSequence
+        return next
+    }
+
+    fun clear() {
+        pending.clear()
+        drainingGeneration = null
+        active = null
+        lastSequence = 0L
+    }
+
+    fun isCurrent(owner: TerminalLeaseIdentity?): Boolean = owner != null && active == owner
+
+    fun enqueue(owner: TerminalLeaseIdentity?, event: JsonObject): Boolean {
+        if (!isCurrent(owner)) return false
+        pending.addLast(event)
+        return true
+    }
+
+    fun beginDrain(owner: TerminalLeaseIdentity?): Boolean {
+        if (!isCurrent(owner) || pending.isEmpty() || drainingGeneration == owner!!.leaseGeneration) return false
+        drainingGeneration = owner.leaseGeneration
+        return true
+    }
+
+    fun nextBatch(owner: TerminalLeaseIdentity): TerminalInputBatch? {
+        if (!isCurrent(owner) || drainingGeneration != owner.leaseGeneration || pending.isEmpty()) return null
+        val count = minOf(maxBatchSize, pending.size)
+        val events = ArrayList<JsonObject>(count)
+        repeat(count) { events.add(pending.removeFirst()) }
+        return TerminalInputBatch(owner, lastSequence + 1L, events)
+    }
+
+    fun markAccepted(batch: TerminalInputBatch): Boolean {
+        if (!isCurrent(batch.owner) || drainingGeneration != batch.owner.leaseGeneration) return false
+        lastSequence = batch.sequence
+        return true
+    }
+
+    fun abandon(owner: TerminalLeaseIdentity): Boolean {
+        if (!isCurrent(owner)) return false
+        clear()
+        return true
+    }
+
+    fun clearPending(owner: TerminalLeaseIdentity): Boolean {
+        if (!isCurrent(owner)) return false
+        pending.clear()
+        return true
+    }
+
+    fun finishDrain(owner: TerminalLeaseIdentity) {
+        if (drainingGeneration == owner.leaseGeneration) drainingGeneration = null
+    }
+}
+
+/** History text bound to the exact terminal and attachment generation whose screen it was paired with. */
+data class TerminalHistorySnapshot(
+    val terminalId: String,
+    val attachGeneration: Long,
+    val text: String,
+) {
+    fun matches(currentTerminalId: String, currentAttachGeneration: Long): Boolean =
+        terminalId == currentTerminalId && attachGeneration == currentAttachGeneration
+}
+
 /**
  * Input after a lost acknowledgement (handoff §7.4): never resend blindly. The desktop's input status says what it
  * accepted. A frame it accepted is done; a frame it did not accept under the same lease is safe to send again with

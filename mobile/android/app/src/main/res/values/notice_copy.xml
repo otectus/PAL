@@ -24,4 +24,6 @@
     <string name="notice_unlock_to_review">Unlock to review</string>
     <string name="notice_unlock_to_view">Unlock to view</string>
     <string name="notice_your_desktop_timer_finished">Your desktop timer finished</string>
+    <string name="notice_send_confirmed_review_draft">A previously sent message was confirmed, but local cleanup evidence was unavailable. Check the conversation before clearing or resending your draft and images.</string>
+    <string name="notice_cache_capacity_exceeded">PAL offline storage is full (20 MiB limit). Send or remove existing drafts or images before adding more.</string>
 </resources>
